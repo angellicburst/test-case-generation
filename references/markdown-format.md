@@ -65,4 +65,5 @@
 - 新增用例可用占位 ID `[TC-NEW]`、`[NEW]` 或省略 ID（写 `> 追溯: ...`），数量声明可暂不改；随后执行 `sync_artifacts.py --assign-ids` 补号并同步数量与 Excel。
 - 只要带 `--excel`，任意缺少 `design_method` 的用例（新增用例或首次由 Markdown 生成 Excel）都会被门禁拦截；需追加 `--default-design-method "<设计方法>"`，或先 `case_baseline.py export` 导出 IR 补全后用 `render_cases.py` 渲染。
 - ID 跳号与 `--renumber` 规则见[测试规则](test-rules.md#用例-id-稳定策略)。
+- `render_cases.py` 与 `sync_artifacts.py` 渲染时会按 `模块 → 类型 → 分组`（各层级首次出现顺序）自动重排 `cases`；重排 ID 必须使用 `case_baseline.py renumber` 或 `sync_artifacts.py --renumber`，严禁手写脚本按数组顺序重排。
 - 修改追溯引用后，引用行顺序、追溯表 `关联用例` 列与正文须一致；以 `sync_artifacts.py` 或 `render_cases.py` 回写，不手工维护关联列。

@@ -212,6 +212,18 @@ def validate_baseline(
         errors.append("meta.title 不能为空。")
     elif _has_newline(meta["title"]):
         errors.append("meta.title 不得包含换行。")
+    elif (
+        meta["requirement_name"]
+        and not _has_newline(meta["requirement_name"])
+        and is_valid_date_or_placeholder(meta["release_date"])
+        and meta["title"]
+        != f"测试用例 - {meta['release_date']} - [{meta['requirement_name']}]"
+    ):
+        errors.append(
+            "meta.title 与 meta.release_date/meta.requirement_name 不一致，"
+            f"标准标题为「测试用例 - {meta['release_date']} - [{meta['requirement_name']}]」；"
+            "可同步更新或删除 meta.title 由脚本自动拼接。"
+        )
     if meta["sheet_name"] in RESERVED_SHEET_NAMES:
         errors.append(
             f"meta.sheet_name 不得使用保留名: {'、'.join(RESERVED_SHEET_NAMES)}。"
@@ -1602,11 +1614,86 @@ def _trace_detail_lines(entry: dict[str, Any], trace_id: str) -> list[str]:
     return lines
 
 
+def _catalog_case_lines(
+    cases: list[dict[str, Any]],
+    module_fallback: dict[str, str] | None = None,
+    sort_tree: bool = False,
+) -> list[str]:
+    ordered = canonical_tree_order(cases) if sort_tree else cases
+    fallback = module_fallback or {}
+    resolved = [
+        (_text(case.get("module")) or fallback.get(_text(case.get("id")), ""), case)
+        for case in ordered
+    ]
+    with_module = any(module for module, _case in resolved)
+    lines = ["=== 用例目录 ==="]
+    for module, case in resolved:
+        cells = [_text(case.get("id"))]
+        if with_module:
+            cells.append(module)
+        cells.extend(
+            [
+                _text(case.get("type")),
+                _text(case.get("priority")),
+                _text(case.get("title")),
+            ]
+        )
+        lines.append(" | ".join(cells))
+    return lines
+
+
+def _derived_case_ids(
+    cases: list[dict[str, Any]], sort_tree: bool = True
+) -> dict[str, list[str]]:
+    derived: dict[str, list[str]] = {}
+    ordered = canonical_tree_order(cases) if sort_tree else cases
+    for case in ordered:
+        case_id = _text(case.get("id"))
+        refs = case.get("traceability_refs")
+        if not case_id or not isinstance(refs, (list, tuple)):
+            continue
+        for ref in refs:
+            trace_id = _text(ref)
+            if not trace_id:
+                continue
+            bucket = derived.setdefault(trace_id, [])
+            if case_id not in bucket:
+                bucket.append(case_id)
+    return derived
+
+
+def _catalog_trace_lines(
+    entries: list[dict[str, Any]],
+    cases: list[dict[str, Any]],
+    derive_case_ids: bool = False,
+    sort_tree: bool = True,
+) -> list[str]:
+    derived = _derived_case_ids(cases, sort_tree) if derive_case_ids else {}
+    lines = ["=== 追溯目录 ==="]
+    for entry in entries:
+        trace_id = _text(entry.get("id"))
+        status = _text(entry.get("status"))
+        if status == "待确认":
+            lines.append(f"{trace_id} | 待确认 | （无）")
+            continue
+        raw_case_ids = entry.get("case_ids")
+        case_ids = (
+            [_text(item) for item in raw_case_ids if _text(item)]
+            if isinstance(raw_case_ids, (list, tuple))
+            else []
+        )
+        if not case_ids:
+            case_ids = derived.get(trace_id, [])
+        lines.append(f"{trace_id} | {status} | {'、'.join(case_ids) or '（无）'}")
+    return lines
+
+
 def _inspect_summary(
     ir: dict[str, Any],
     source: str,
     ids: list[str],
     trace_ids: list[str] | None = None,
+    list_catalog: bool = False,
 ) -> list[str]:
     meta = ir.get("meta") or {}
     cases = [case for case in ir.get("cases") or [] if isinstance(case, dict)]
@@ -1648,6 +1735,19 @@ def _inspect_summary(
     if pending:
         for entry in pending:
             lines.append(_pending_summary_line(entry))
+    if list_catalog:
+        lines.append("")
+        lines.extend(
+            _catalog_case_lines(cases, sort_tree=source == "Baseline IR")
+        )
+        lines.extend(
+            _catalog_trace_lines(
+                entries,
+                cases,
+                derive_case_ids=source == "Baseline IR",
+                sort_tree=source == "Baseline IR",
+            )
+        )
 
     hint = (
         "Markdown 不含设计方法（以 Excel 为准）"
@@ -1681,6 +1781,7 @@ def _merged_sources(
     sheetnames: list[str] | None,
     ids: list[str],
     trace_ids: list[str] | None,
+    list_catalog: bool = False,
 ) -> list[str]:
     """Merge several parsed artifacts into one summary (Markdown > Excel > IR)."""
     priority = {"Markdown": 0, "Excel": 1, "Baseline IR": 2}
@@ -1804,6 +1905,35 @@ def _merged_sources(
     if differing:
         lines.append("警告：跨源摘要不一致（" + "、".join(differing) + "）。")
 
+    if list_catalog:
+        module_fallback: dict[str, str] | None = None
+        if primary_name == "Excel":
+            baseline_ir = next(
+                (ir for name, ir in sources if name == "Baseline IR"), None
+            )
+            if baseline_ir is not None:
+                module_fallback = {
+                    _text(case.get("id")): _text(case.get("module"))
+                    for case in baseline_ir.get("cases") or []
+                    if isinstance(case, dict) and _text(case.get("id"))
+                }
+        lines.append("")
+        lines.extend(
+            _catalog_case_lines(
+                cases,
+                module_fallback=module_fallback,
+                sort_tree=primary_name == "Baseline IR",
+            )
+        )
+        lines.extend(
+            _catalog_trace_lines(
+                entries,
+                cases,
+                derive_case_ids=entry_source[0] == "Baseline IR",
+                sort_tree=primary_name == "Baseline IR",
+            )
+        )
+
     design_methods: dict[str, str] = {}
     for _name, ir in sources:
         for case in ir.get("cases") or []:
@@ -1857,6 +1987,7 @@ def inspect_artifacts(
     ids: list[str] | None = None,
     trace_ids: list[str] | None = None,
     merged: bool = False,
+    list_catalog: bool = False,
 ) -> tuple[list[str], list[str]]:
     """Build a read-only summary of Markdown / Excel / IR artifacts."""
     if markdown_path is None and excel_path is None and baseline_path is None:
@@ -1877,7 +2008,11 @@ def inspect_artifacts(
         else:
             artifacts.append(("Baseline IR", ir))
             if not merged:
-                lines.extend(_inspect_summary(ir, "Baseline IR", wanted, wanted_traces))
+                lines.extend(
+                    _inspect_summary(
+                        ir, "Baseline IR", wanted, wanted_traces, list_catalog
+                    )
+                )
                 lines.append("")
 
     if markdown_path is not None:
@@ -1887,7 +2022,9 @@ def inspect_artifacts(
         else:
             artifacts.append(("Markdown", ir))
             if not merged:
-                lines.extend(_inspect_summary(ir, "Markdown", wanted, wanted_traces))
+                lines.extend(
+                    _inspect_summary(ir, "Markdown", wanted, wanted_traces, list_catalog)
+                )
                 lines.append("")
 
     if excel_path is not None:
@@ -1904,17 +2041,25 @@ def inspect_artifacts(
                 workbook.close()
             artifacts.append(("Excel", ir))
             if not merged:
-                sheet_lines = _inspect_summary(ir, "Excel", wanted, wanted_traces)
+                sheet_lines = _inspect_summary(
+                    ir, "Excel", wanted, wanted_traces, list_catalog
+                )
                 sheet_lines.insert(1, "工作表：" + "、".join(sheetnames))
                 lines.extend(sheet_lines)
                 lines.append("")
 
     if merged:
         if len(artifacts) >= 2:
-            lines.extend(_merged_sources(artifacts, sheetnames, wanted, wanted_traces))
+            lines.extend(
+                _merged_sources(
+                    artifacts, sheetnames, wanted, wanted_traces, list_catalog
+                )
+            )
         elif artifacts:
             name, ir = artifacts[0]
-            merged_lines = _inspect_summary(ir, name, wanted, wanted_traces)
+            merged_lines = _inspect_summary(
+                ir, name, wanted, wanted_traces, list_catalog
+            )
             if sheetnames:
                 merged_lines.insert(1, "工作表：" + "、".join(sheetnames))
             lines.extend(merged_lines)
@@ -1954,6 +2099,35 @@ def _cleanup_baseline(baseline: str) -> int:
     return 0
 
 
+def _cli_id_errors(ir: dict[str, Any], require_all: bool) -> list[str]:
+    """Minimal pre-write guard for the assign-ids and renumber CLIs.
+
+    Deliberately skips full ``validate_baseline`` so draft IRs without
+    derived ``case_ids`` remain usable.
+    """
+    errors: list[str] = []
+    seen: set[str] = set()
+    for index, case in enumerate(ir["cases"], start=1):
+        case_id = case["id"]
+        label = f"第 {index} 条用例"
+        if case_id in PLACEHOLDER_IDS:
+            if require_all:
+                errors.append(
+                    f"{label}缺少用例 ID，无法重排；请先用 assign-ids 补号。"
+                )
+            continue
+        if ID_INVALID_PATTERN.search(case_id):
+            errors.append(
+                f"{label}的用例 ID '{case_id}' 含非法字符（空白、逗号或方括号）。"
+            )
+            continue
+        if case_id in seen:
+            errors.append(f"用例 ID 重复: '{case_id}'。")
+            continue
+        seen.add(case_id)
+    return errors
+
+
 def main(argv: list[str] | None = None) -> int:
     configure_utf8_stdio()
     parser = argparse.ArgumentParser(description="校验、导出与维护合并 IR。")
@@ -1984,7 +2158,7 @@ def main(argv: list[str] | None = None) -> int:
     assign.add_argument("--baseline", required=True)
     assign.add_argument("--id-prefix")
 
-    renumber = subparsers.add_parser("renumber", help="定稿前重排全部用例 ID")
+    renumber = subparsers.add_parser("renumber", help="首轮对外汇报前或用户明确要求定稿/重排时重排全部用例 ID")
     renumber.add_argument("--baseline", required=True)
     renumber.add_argument("--id-prefix")
 
@@ -1995,6 +2169,11 @@ def main(argv: list[str] | None = None) -> int:
     inspect.add_argument("--sheet-name", default="测试用例")
     inspect.add_argument("--ids", help="逗号分隔的用例 ID，打印明细")
     inspect.add_argument("--trace-ids", help="逗号分隔的追溯 ID，打印条目明细")
+    inspect.add_argument(
+        "--list",
+        action="store_true",
+        help="在摘要后追加全量用例目录与追溯目录（只读）",
+    )
     inspect.add_argument(
         "--merged",
         action="store_true",
@@ -2020,6 +2199,7 @@ def main(argv: list[str] | None = None) -> int:
                 ids=[value for value in ids if value],
                 trace_ids=[value for value in trace_ids if value],
                 merged=args.merged,
+                list_catalog=args.list,
             )
             for line in lines:
                 print(line)
@@ -2105,6 +2285,10 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.command == "assign-ids":
             ir = load_baseline(args.baseline)
+            errors = _cli_id_errors(ir, require_all=False)
+            if errors:
+                print("\n".join(errors), file=sys.stderr)
+                return 1
             assigned = assign_missing_ids(ir["cases"], args.id_prefix)
             _write_ir(Path(args.baseline).expanduser().resolve(), ir, force=True)
             if assigned:
@@ -2115,9 +2299,16 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.command == "renumber":
             ir = load_baseline(args.baseline)
+            errors = _cli_id_errors(ir, require_all=True)
+            if errors:
+                print("\n".join(errors), file=sys.stderr)
+                return 1
             mapping = renumber_cases(ir["cases"], ir["traceability"], args.id_prefix)
             _write_ir(Path(args.baseline).expanduser().resolve(), ir, force=True)
-            print(f"已重排 {len(mapping)} 条用例 ID。")
+            changes = {old: new for old, new in mapping.items() if old != new}
+            print(f"已重排 {len(mapping)} 条用例 ID，变更 {len(changes)} 条。")
+            for old, new in changes.items():
+                print(f"{old} -> {new}")
             return 0
 
         if args.command == "cleanup":

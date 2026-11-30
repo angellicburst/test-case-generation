@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from case_baseline import (
+    PLACEHOLDER_IDS,
     load_baseline_raw,
     prepare_render_ir,
 )
@@ -76,6 +77,15 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as exc:
         print(str(exc), file=sys.stderr)
         return 1
+
+    raw_cases = raw.get("cases") if isinstance(raw, dict) else None
+    raw_case_ids = {
+        str(raw_id).strip()
+        for case in (raw_cases if isinstance(raw_cases, (list, tuple)) else ())
+        if isinstance(case, dict)
+        and (raw_id := case.get("id")) is not None
+        and str(raw_id).strip() not in PLACEHOLDER_IDS
+    }
 
     ir, errors, warnings = build_render_ir(
         raw,
@@ -157,6 +167,18 @@ def main(argv: list[str] | None = None) -> int:
             baseline_path.unlink(missing_ok=True)
         except OSError as exc:
             print(f"提示：临时 IR 未删除: {baseline_path}（{exc}）", file=sys.stderr)
+
+    if args.assign_ids and not args.cleanup_baseline:
+        assigned = [
+            case["id"] for case in ir["cases"] if case["id"] not in raw_case_ids
+        ]
+        if assigned:
+            print(
+                f"提示：本次渲染分配了新 ID（{', '.join(assigned)}），未回写临时 IR；"
+                f"若保留 IR 继续维护，请先执行 case_baseline.py assign-ids "
+                f'--baseline "{baseline_path}" 固化。',
+                file=sys.stderr,
+            )
 
     for warning in warnings:
         print(f"提示：{warning}", file=sys.stderr)

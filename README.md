@@ -25,7 +25,7 @@
 
 用户未指定格式时默认 Markdown。输出路径优先级：用户指定目录或完整文件名 → 项目已有 `TCD/{上线日期}/{格式}/` 约定 → 询问用户。`{格式}` 取 `Markdown` 或 `Excel`。`{上线日期}` 为 `YYYY-MM-DD`；用户确认不使用具体日期时写 `未指定日期`。
 
-**交付目录只保留最终的 `.md` / `.xlsx`**：追溯与待确认数据已内嵌在两种格式中，不再生成矩阵 JSON 或临时 IR；无待确认且无后续修改时，用 `case_baseline.py cleanup --baseline "<ir.json>"` 在 `inspect` 抽查闭环后清理；有待确认项时保留 IR 至确认完成。
+**交付目录只保留最终的 `.md` / `.xlsx`**：追溯与待确认数据已内嵌在两种格式中，不再生成矩阵 JSON 或临时 IR；产物无未解决的 `待确认` 且汇报中无待裁决后续变更时，用 `case_baseline.py cleanup --baseline "<ir.json>"` 在 `inspect` 抽查闭环后清理；仍有待确认或待裁决项时保留 IR 至确认完成。
 
 ## 目录结构
 
@@ -81,7 +81,7 @@ python "{本目录}/scripts/render_cases.py" --baseline "<ir.json>" --markdown "
 python "{本目录}/scripts/render_cases.py" --baseline "<ir.json>" --markdown "<输出.md>" --force
 ```
 
-渲染成功后先用 `inspect` 抽查，确认无待确认项、无后续确认且抽查无误后，再清理临时 IR：
+渲染成功后先用 `inspect` 抽查，当产物无未解决的 `待确认`、汇报中无待裁决后续变更且抽查无误后，再清理临时 IR（仍有待确认或待裁决项时保留至确认收敛）：
 
 ```bash
 python "{本目录}/scripts/case_baseline.py" inspect --markdown "<输出.md>" --excel "<输出.xlsx>" --merged
@@ -98,6 +98,8 @@ python "{本目录}/scripts/case_baseline.py" check --baseline "<ir.json>" [--re
 python "{本目录}/scripts/case_baseline.py" check --baseline "<ir.json>" --draft [--assign-ids] [--require-excel-fields]
 ```
 
+`export` 导出的 `meta.title` 与 `case_ids` 均为派生字段，保留即可：`render_cases.py` 会自动重算 `case_ids`（勿在调默认 `check` 前删 `case_ids`）；修改 `release_date` 或 `requirement_name` 时须同步更新或删除 `meta.title`。
+
 默认 `check` 要求已结算终态（含脚本派生的 `case_ids` 与无残留 `待覆盖`），用于核验终态与导出一致性。起草态 IR 可用 `check --draft` 只读预检结算（可省略 `case_ids`、`待覆盖` 自动转正）；`--assign-ids` 仅可与 `--draft` 连用，只打印模拟补号结果，不写回 IR。`--draft` 仅证明 IR 可渲染，不替代默认 `check` 的终态校验。
 
 抽查现有产物的用例分布、单条用例与追溯条目详情（只读，不改文件）：
@@ -107,9 +109,10 @@ python "{本目录}/scripts/case_baseline.py" inspect --markdown "<文件.md>"
 python "{本目录}/scripts/case_baseline.py" inspect --excel "<文件.xlsx>" --ids TC-XXX-001,TC-XXX-002
 python "{本目录}/scripts/case_baseline.py" inspect --markdown "<文件.md>" --trace-ids TRACE-XXX-001,TRACE-XXX-002
 python "{本目录}/scripts/case_baseline.py" inspect --markdown "<文件.md>" --excel "<文件.xlsx>" --merged --ids TC-XXX-001 --trace-ids TRACE-XXX-001
+python "{本目录}/scripts/case_baseline.py" inspect --markdown "<文件.md>" --excel "<文件.xlsx>" --merged --list
 ```
 
-`--ids` 明细含前置操作、测试数据、测试步骤、预期结果与后置操作；`--trace-ids` 明细含状态、来源、定位，已覆盖条目附规则与关联用例，待确认条目附未明确项、当前测试假设与确认问题。摘要含 `补充说明`（Excel `生成说明` 的补充说明，用于核验删减留痕），待确认条目以单行四元组展示 `来源｜定位 / 未明确 / 假设 / 问题`。
+`--ids` 明细含前置操作、测试数据、测试步骤、预期结果与后置操作；`--trace-ids` 明细含状态、来源、定位，已覆盖条目附规则与关联用例，待确认条目附未明确项、当前测试假设与确认问题。`--list` 在摘要后、明细前追加 `=== 用例目录 ===`（`ID | 模块 | 类型 | 优先级 | 标题`，来源均无模块信息时省略模块列）与 `=== 追溯目录 ===`（`追溯 ID | 状态 | 关联用例`），一次核对全量 ID↔标题映射；Baseline IR 单源按渲染树序输出，追溯条目缺 `case_ids` 时按用例引用反推。摘要含 `补充说明`（Excel `生成说明` 的补充说明，用于核验删减留痕），待确认条目以单行四元组展示 `来源｜定位 / 未明确 / 假设 / 问题`。
 
 Markdown 不含覆盖范围、补充说明与设计方法字段：`--markdown` 单源摘要的这两行显示“以 Excel 生成说明为准”，用例明细的设计方法显示“Markdown 不含设计方法（以 Excel 为准）”。Excel 不含模块列，`--excel` 摘要的按模块行显示“Excel 不含模块列（未统计）”。
 
@@ -121,6 +124,15 @@ Markdown 不含覆盖范围、补充说明与设计方法字段：`--markdown` �
 python "{本目录}/scripts/sync_artifacts.py" --from-markdown "<文件.md>" --excel "<文件.xlsx>" --assign-ids --default-design-method "等价类划分"
 python "{本目录}/scripts/sync_artifacts.py" --from-markdown "<文件.md>" --renumber
 ```
+
+从临时 IR 补号或重排（写回该 IR）：
+
+```bash
+python "{本目录}/scripts/case_baseline.py" assign-ids --baseline "<ir.json>" [--id-prefix "TC-XXX"]
+python "{本目录}/scripts/case_baseline.py" renumber --baseline "<ir.json>" [--id-prefix "TC-XXX"]
+```
+
+`render_cases.py --assign-ids` 仅在本次渲染中分配 ID、不回写临时 IR；需固化回保留中的 IR 时，渲染前先执行 `case_baseline.py assign-ids --baseline "<ir.json>"`。用例树与 ID 的重排规则见 [Markdown 规范](references/markdown-format.md#人工改稿与维护)。
 
 单独校验：
 
@@ -150,7 +162,7 @@ python "{本目录}/scripts/validate_traceability_bundle.py" --markdown "<文件
 - 通用设计规则（功能点拆分、测试类型、优先级、边界、断言、数据隔离、ID 稳定、待确认收敛等）见 [测试规则](references/test-rules.md)。
 - Markdown：`- [ ]` 任务树；用例标题只写 `{正向|反向}-{标题}-{P0..P4}`；下一行是 `> [TC-ID] 追溯: TRACE-ID`；5 个内容字段按 前置操作 → 测试数据 → 测试步骤 → 预期结果 → 后置操作 排列；文末 `## 需求追溯` / `### 需求追溯表`，有待确认项时增加 `### 待确认项`。详见 [Markdown 规范](references/markdown-format.md)。
 - Excel：11 列固定表头（追溯 ID、用例 ID、用例标题、用例类型、设计方法、优先级、前置操作、测试数据、测试步骤、预期结果、后置操作），`测试用例` / `生成说明` / `需求追溯` 三个工作表，有待确认项时增加 `待确认项`；仅纯文本，不含公式。详见 [Excel 规范](references/excel-format.md)。
-- 用例 ID 为 `TC-{需求简写}-{3 位流水号}`，是永久主键：删除可跳号，新增取最大值 +1；仅定稿前可 `--renumber`。
+- 用例 ID 为 `TC-{需求简写}-{3 位流水号}`，是永久主键：删除可跳号，新增取最大值 +1；首轮对外汇报后默认保持稳定，未经用户明确指令定稿/重排不得擅自重排（详见[测试规则](references/test-rules.md#用例-id-稳定策略)）。
 - 追溯条目用 `待覆盖`、`已覆盖`、`待确认` 管理，内嵌在产物中并与用例双向关联；交付前不得残留 `待覆盖`。详见 [需求追溯与待确认规范](references/traceability-matrix.md)。
 
 ## 常见问题

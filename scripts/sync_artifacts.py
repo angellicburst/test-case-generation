@@ -124,7 +124,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--from-markdown", required=True, help="人工编辑后的 Markdown 文件")
     parser.add_argument("--excel", help="既有或待生成的 Excel 文件")
     parser.add_argument("--assign-ids", action="store_true", help="为新增用例补号")
-    parser.add_argument("--renumber", action="store_true", help="定稿前重排全部用例 ID")
+    parser.add_argument("--renumber", action="store_true", help="首轮对外汇报前或用户明确要求定稿/重排时重排全部用例 ID")
     parser.add_argument("--id-prefix", help="补号或重排使用的需求简写前缀")
     parser.add_argument("--default-design-method", help="回填缺失设计方法时使用的默认值")
     parser.add_argument("--sheet-name", default="测试用例", help="主工作表名称")
