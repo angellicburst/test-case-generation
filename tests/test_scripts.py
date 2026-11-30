@@ -3983,6 +3983,490 @@ class InspectSummaryTests(unittest.TestCase):
         self.assertIn("无法读取", errors[0])
 
 
+class InspectCatalogTests(unittest.TestCase):
+    """P0-1: `inspect --list` prints the full case and traceability catalog."""
+
+    def _render(self, directory: Path, ir: dict) -> tuple[Path, Path, Path]:
+        baseline = directory / "ir.json"
+        baseline.write_text(json.dumps(ir, ensure_ascii=False), encoding="utf-8")
+        markdown = directory / "cases.md"
+        excel = directory / "cases.xlsx"
+        self.assertEqual(
+            render_cases_main(
+                [
+                    "--baseline",
+                    str(baseline),
+                    "--markdown",
+                    str(markdown),
+                    "--excel",
+                    str(excel),
+                ]
+            ),
+            0,
+        )
+        return baseline, markdown, excel
+
+    def _write_ir(self, directory: Path, ir: dict) -> Path:
+        baseline = directory / "ir.json"
+        baseline.write_text(json.dumps(ir, ensure_ascii=False), encoding="utf-8")
+        return baseline
+
+    def _section(self, lines: list[str], header: str) -> list[str]:
+        start = lines.index(header)
+        end = next(
+            (
+                index
+                for index in range(start + 1, len(lines))
+                if lines[index].startswith("===")
+            ),
+            len(lines),
+        )
+        return lines[start + 1 : end]
+
+    def test_markdown_single_source_lists_full_catalog(self):
+        with tempfile.TemporaryDirectory() as directory:
+            _, markdown, _ = self._render(Path(directory), valid_ir())
+            lines, errors = inspect_artifacts(markdown_path=markdown, list_catalog=True)
+        self.assertEqual(errors, [])
+        self.assertEqual(
+            self._section(lines, "=== 用例目录 ==="),
+            ["TC-ZC-001 | 注册模块 | 功能测试 | P0 | [注册模块]_[注册]_[合法手机号]_[成功]"],
+        )
+        self.assertEqual(
+            self._section(lines, "=== 追溯目录 ==="),
+            ["TRACE-REG-001 | 已覆盖 | TC-ZC-001"],
+        )
+
+    def test_excel_single_source_omits_module_column(self):
+        ir = valid_ir()
+        ir["cases"][0]["title"] = "合法手机号注册成功"
+        with tempfile.TemporaryDirectory() as directory:
+            _, _, excel = self._render(Path(directory), ir)
+            lines, errors = inspect_artifacts(excel_path=excel, list_catalog=True)
+        self.assertEqual(errors, [])
+        self.assertEqual(
+            self._section(lines, "=== 用例目录 ==="),
+            ["TC-ZC-001 | 功能测试 | P0 | 合法手机号注册成功"],
+        )
+
+    def test_baseline_ir_sorts_tree_order_and_derives_case_ids(self):
+        with tempfile.TemporaryDirectory() as directory:
+            baseline = self._write_ir(Path(directory), interleaved_ir())
+            lines, errors = inspect_artifacts(baseline_path=baseline, list_catalog=True)
+        self.assertEqual(errors, [])
+        self.assertEqual(
+            [row.split(" | ")[0] for row in self._section(lines, "=== 用例目录 ===")],
+            ["TC-ZC-001", "TC-ZC-003", "TC-ZC-002"],
+        )
+        self.assertEqual(
+            self._section(lines, "=== 追溯目录 ==="),
+            ["TRACE-REG-001 | 待覆盖 | TC-ZC-001、TC-ZC-003、TC-ZC-002"],
+        )
+
+    def test_baseline_ir_keeps_declared_case_ids(self):
+        ir = interleaved_ir()
+        ir["traceability"][0]["case_ids"] = ["TC-ZC-002"]
+        with tempfile.TemporaryDirectory() as directory:
+            baseline = self._write_ir(Path(directory), ir)
+            lines, errors = inspect_artifacts(baseline_path=baseline, list_catalog=True)
+        self.assertEqual(errors, [])
+        self.assertEqual(
+            self._section(lines, "=== 追溯目录 ==="),
+            ["TRACE-REG-001 | 待覆盖 | TC-ZC-002"],
+        )
+
+    def test_merged_markdown_and_excel_lists_catalog_once(self):
+        with tempfile.TemporaryDirectory() as directory:
+            _, markdown, excel = self._render(Path(directory), valid_ir_two_cases())
+            lines, errors = inspect_artifacts(
+                markdown_path=markdown,
+                excel_path=excel,
+                merged=True,
+                list_catalog=True,
+            )
+        self.assertEqual(errors, [])
+        self.assertEqual(
+            [line for line in lines if line.startswith("=== ")],
+            ["=== 合并摘要（Markdown + Excel） ===", "=== 用例目录 ===", "=== 追溯目录 ==="],
+        )
+        self.assertEqual(
+            self._section(lines, "=== 用例目录 ==="),
+            [
+                "TC-ZC-001 | 注册模块 | 功能测试 | P0 | [注册模块]_[注册]_[合法手机号]_[成功]",
+                "TC-ZC-002 | 注册模块 | 功能测试 | P1 | [注册模块]_[注册]_[错误手机号]_[失败]",
+            ],
+        )
+        self.assertEqual(
+            self._section(lines, "=== 追溯目录 ==="),
+            ["TRACE-REG-001 | 已覆盖 | TC-ZC-001、TC-ZC-002"],
+        )
+
+    def test_merged_excel_fills_module_from_baseline_ir(self):
+        ir = valid_ir()
+        ir["cases"][0]["title"] = "合法手机号注册成功"
+        with tempfile.TemporaryDirectory() as directory:
+            baseline, _, excel = self._render(Path(directory), ir)
+            lines, errors = inspect_artifacts(
+                excel_path=excel,
+                baseline_path=baseline,
+                merged=True,
+                list_catalog=True,
+            )
+        self.assertEqual(errors, [])
+        self.assertEqual(
+            self._section(lines, "=== 用例目录 ==="),
+            ["TC-ZC-001 | 注册模块 | 功能测试 | P0 | 合法手机号注册成功"],
+        )
+
+    def test_catalog_lists_more_than_thirty_cases_in_full(self):
+        ir = valid_ir()
+        base = ir["cases"][0]
+        cases = []
+        for index in range(1, 36):
+            case = deepcopy(base)
+            case.update({"id": f"TC-ZC-{index:03d}", "title": f"场景 {index}"})
+            cases.append(case)
+        ir["cases"] = cases
+        ir["traceability"][0]["case_ids"] = []
+        with tempfile.TemporaryDirectory() as directory:
+            baseline = self._write_ir(Path(directory), ir)
+            lines, errors = inspect_artifacts(baseline_path=baseline, list_catalog=True)
+        self.assertEqual(errors, [])
+        rows = self._section(lines, "=== 用例目录 ===")
+        self.assertEqual(len(rows), 35)
+        self.assertFalse(any("…" in row for row in rows))
+        self.assertEqual(rows[0].split(" | ")[0], "TC-ZC-001")
+        self.assertEqual(rows[-1].split(" | ")[0], "TC-ZC-035")
+        trace_row = self._section(lines, "=== 追溯目录 ===")[0]
+        self.assertIn("TC-ZC-015", trace_row)
+        self.assertTrue(trace_row.endswith("TC-ZC-035"))
+
+    def test_catalog_precedes_requested_details(self):
+        with tempfile.TemporaryDirectory() as directory:
+            baseline, markdown, _ = self._render(Path(directory), valid_ir())
+            lines, errors = inspect_artifacts(
+                markdown_path=markdown,
+                baseline_path=baseline,
+                merged=True,
+                ids=["TC-ZC-001"],
+                trace_ids=["TRACE-REG-001"],
+                list_catalog=True,
+            )
+        self.assertEqual(errors, [])
+        positions = {
+            label: lines.index(label)
+            for label in (
+                "=== 用例目录 ===",
+                "=== 追溯目录 ===",
+                "--- TC-ZC-001 ---",
+                "--- TRACE-REG-001 ---",
+            )
+        }
+        self.assertLess(positions["=== 用例目录 ==="], positions["=== 追溯目录 ==="])
+        self.assertLess(positions["=== 追溯目录 ==="], positions["--- TC-ZC-001 ---"])
+        self.assertLess(positions["--- TC-ZC-001 ---"], positions["--- TRACE-REG-001 ---"])
+
+    def test_pending_entry_lists_no_cases(self):
+        for with_case_ids in (False, True):
+            with self.subTest(with_case_ids=with_case_ids):
+                ir = pending_ir()
+                if with_case_ids:
+                    ir["traceability"][1]["case_ids"] = ["TC-ZC-001"]
+                with tempfile.TemporaryDirectory() as directory:
+                    baseline = self._write_ir(Path(directory), ir)
+                    lines, errors = inspect_artifacts(
+                        baseline_path=baseline, list_catalog=True
+                    )
+                self.assertEqual(errors, [])
+                self.assertIn(
+                    "TRACE-REG-Q01 | 待确认 | （无）",
+                    self._section(lines, "=== 追溯目录 ==="),
+                )
+
+    def test_retained_ir_without_case_ids_derives_deduped_in_order(self):
+        ir = valid_ir_two_cases()
+        ir["traceability"][0].pop("case_ids")
+        ir["cases"][1]["traceability_refs"] = ["TRACE-REG-001", "TRACE-REG-001"]
+        with tempfile.TemporaryDirectory() as directory:
+            baseline = self._write_ir(Path(directory), ir)
+            lines, errors = inspect_artifacts(baseline_path=baseline, list_catalog=True)
+        self.assertEqual(errors, [])
+        self.assertEqual(
+            self._section(lines, "=== 追溯目录 ==="),
+            ["TRACE-REG-001 | 已覆盖 | TC-ZC-001、TC-ZC-002"],
+        )
+
+    def test_merged_excel_trace_source_derives_in_source_order(self):
+        ir = valid_ir()
+        base = ir["cases"][0]
+        specs = (
+            ("模块甲", "功能测试", "场景一"),
+            ("模块甲", "回归测试", "场景二"),
+            ("模块乙", "功能测试", "场景三"),
+        )
+        cases = []
+        for index, (module, type_name, title) in enumerate(specs, start=1):
+            case = deepcopy(base)
+            case.update(
+                {
+                    "id": f"TC-DM-{index:03d}",
+                    "module": module,
+                    "type": type_name,
+                    "title": title,
+                    "traceability_refs": ["TRACE-1"],
+                }
+            )
+            cases.append(case)
+        ir["cases"] = cases
+        ir["traceability"] = [
+            {
+                "id": "TRACE-1",
+                "source": "需求.md",
+                "location": "1 规则",
+                "rule": "示例规则",
+                "status": "已覆盖",
+                "case_ids": [case["id"] for case in cases],
+            }
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            directory_path = Path(directory)
+            workbook_path = directory_path / "cases.xlsx"
+            save_workbook_atomic(build_workbook_from_ir(ir), workbook_path)
+            workbook = load_workbook(workbook_path)
+            sheet = workbook["需求追溯"]
+            sheet.delete_rows(3, sheet.max_row - 2)
+            workbook.save(workbook_path)
+            workbook.close()
+
+            baseline_ir = deepcopy(ir)
+            baseline_ir["traceability"][0].pop("case_ids")
+            baseline = self._write_ir(directory_path, baseline_ir)
+            lines, errors = inspect_artifacts(
+                excel_path=workbook_path,
+                baseline_path=baseline,
+                merged=True,
+                list_catalog=True,
+            )
+        self.assertEqual(errors, [])
+        self.assertEqual(
+            [row.split(" | ")[0] for row in self._section(lines, "=== 用例目录 ===")],
+            ["TC-DM-001", "TC-DM-002", "TC-DM-003"],
+        )
+        self.assertEqual(
+            self._section(lines, "=== 追溯目录 ==="),
+            ["TRACE-1 | 已覆盖 | TC-DM-001、TC-DM-002、TC-DM-003"],
+        )
+
+    def test_cli_accepts_list_flag(self):
+        with tempfile.TemporaryDirectory() as directory:
+            baseline = self._write_ir(Path(directory), valid_ir())
+            stdout = io.StringIO()
+            with redirect_stdout(stdout), redirect_stderr(io.StringIO()):
+                code = case_baseline.main(
+                    ["inspect", "--baseline", str(baseline), "--list"]
+                )
+        self.assertEqual(code, 0)
+        output = stdout.getvalue()
+        self.assertIn("=== 用例目录 ===\nTC-ZC-001", output)
+        self.assertIn("=== 追溯目录 ===\nTRACE-REG-001", output)
+
+
+class IdCommandGuardTests(unittest.TestCase):
+    """P0-2: assign-ids/renumber guards and the render_cases writeback hint."""
+
+    def _write(self, directory: Path, ir: dict) -> Path:
+        baseline = directory / "ir.json"
+        baseline.write_text(json.dumps(ir, ensure_ascii=False), encoding="utf-8")
+        return baseline
+
+    def _run(self, argv: list[str]) -> tuple[int, str, str]:
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            code = case_baseline.main(argv)
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def _assert_blocked(self, mutate, expected: str) -> None:
+        ir = valid_ir_two_cases()
+        mutate(ir)
+        with tempfile.TemporaryDirectory() as directory:
+            baseline = self._write(Path(directory), ir)
+            digest = hashlib.sha256(baseline.read_bytes()).hexdigest()
+            code, _, stderr = self._run(["renumber", "--baseline", str(baseline)])
+            self.assertEqual(code, 1)
+            self.assertIn(expected, stderr)
+            self.assertEqual(hashlib.sha256(baseline.read_bytes()).hexdigest(), digest)
+
+    def test_renumber_rejects_empty_placeholder_invalid_and_duplicate(self):
+        cases = (
+            (lambda ir: ir["cases"][1].update({"id": ""}), "缺少用例 ID"),
+            (lambda ir: ir["cases"][1].update({"id": "TC-NEW"}), "缺少用例 ID"),
+            (lambda ir: ir["cases"][1].update({"id": "TC ZC 002"}), "含非法字符"),
+            (lambda ir: ir["cases"][1].update({"id": "TC-ZC-001"}), "用例 ID 重复"),
+        )
+        for mutate, expected in cases:
+            with self.subTest(expected=expected):
+                self._assert_blocked(mutate, expected)
+
+    def test_renumber_single_prefix_uses_tree_order_and_prints_changes(self):
+        ir = interleaved_ir()
+        ir["cases"][0]["id"] = "FOO-7"
+        ir["cases"][1]["id"] = "BAR-3"
+        ir["cases"][2]["id"] = "FOO-9"
+        with tempfile.TemporaryDirectory() as directory:
+            baseline = self._write(Path(directory), ir)
+            code, stdout, _ = self._run(
+                ["renumber", "--baseline", str(baseline), "--id-prefix", "TC-ZC"]
+            )
+            self.assertEqual(code, 0)
+            self.assertIn("已重排 3 条用例 ID，变更 3 条。", stdout)
+            self.assertIn("FOO-7 -> TC-ZC-001", stdout)
+            self.assertIn("FOO-9 -> TC-ZC-002", stdout)
+            self.assertIn("BAR-3 -> TC-ZC-003", stdout)
+            written = json.loads(baseline.read_text(encoding="utf-8"))
+
+            code, stdout, _ = self._run(
+                ["renumber", "--baseline", str(baseline), "--id-prefix", "TC-ZC"]
+            )
+            self.assertEqual(code, 0)
+            self.assertIn("已重排 3 条用例 ID，变更 0 条。", stdout)
+            self.assertNotIn(" -> ", stdout)
+
+        self.assertEqual(
+            [case["id"] for case in written["cases"]],
+            ["TC-ZC-001", "TC-ZC-002", "TC-ZC-003"],
+        )
+        self.assertEqual(written["traceability"][0]["case_ids"], [])
+
+    def test_renumber_multi_prefix_counts_each_prefix_by_tree_order(self):
+        ir = interleaved_ir()
+        ir["cases"][0]["id"] = "TC-A-005"
+        ir["cases"][1]["id"] = "TC-B-009"
+        ir["cases"][2]["id"] = "TC-A-002"
+        with tempfile.TemporaryDirectory() as directory:
+            baseline = self._write(Path(directory), ir)
+            code, stdout, _ = self._run(["renumber", "--baseline", str(baseline)])
+            self.assertEqual(code, 0)
+            self.assertIn("已重排 3 条用例 ID，变更 2 条。", stdout)
+            self.assertIn("TC-A-005 -> TC-A-001", stdout)
+            self.assertIn("TC-B-009 -> TC-B-001", stdout)
+            self.assertNotIn("TC-A-002 ->", stdout)
+            written = json.loads(baseline.read_text(encoding="utf-8"))
+        self.assertEqual(
+            [case["id"] for case in written["cases"]],
+            ["TC-A-001", "TC-A-002", "TC-B-001"],
+        )
+
+    def test_renumber_folds_non_numeric_id_into_default_prefix(self):
+        ir = interleaved_ir()
+        ir["cases"][0]["id"] = "CUSTOM"
+        ir["cases"][1]["id"] = "TC-ZC-002"
+        ir["cases"][2]["id"] = "TC-ZC-003"
+        with tempfile.TemporaryDirectory() as directory:
+            baseline = self._write(Path(directory), ir)
+            code, stdout, _ = self._run(["renumber", "--baseline", str(baseline)])
+            self.assertEqual(code, 0)
+            self.assertIn("已重排 3 条用例 ID，变更 3 条。", stdout)
+            self.assertIn("CUSTOM -> TC-ZC-001", stdout)
+            self.assertIn("TC-ZC-003 -> TC-ZC-002", stdout)
+            self.assertIn("TC-ZC-002 -> TC-ZC-003", stdout)
+            written = json.loads(baseline.read_text(encoding="utf-8"))
+        self.assertEqual(
+            [case["id"] for case in written["cases"]],
+            ["TC-ZC-001", "TC-ZC-002", "TC-ZC-003"],
+        )
+
+    def test_assign_ids_rejects_duplicate_and_invalid_ids(self):
+        cases = (
+            (lambda ir: ir["cases"][1].update({"id": "TC-ZC-001"}), "用例 ID 重复"),
+            (lambda ir: ir["cases"][1].update({"id": "TC[ZC]002"}), "含非法字符"),
+        )
+        for mutate, expected in cases:
+            with self.subTest(expected=expected):
+                ir = valid_ir_two_cases()
+                mutate(ir)
+                with tempfile.TemporaryDirectory() as directory:
+                    baseline = self._write(Path(directory), ir)
+                    digest = hashlib.sha256(baseline.read_bytes()).hexdigest()
+                    code, _, stderr = self._run(
+                        ["assign-ids", "--baseline", str(baseline)]
+                    )
+                    self.assertEqual(code, 1)
+                    self.assertIn(expected, stderr)
+                    self.assertEqual(
+                        hashlib.sha256(baseline.read_bytes()).hexdigest(), digest
+                    )
+
+    def test_assign_ids_cli_still_assigns_placeholders(self):
+        ir = valid_ir()
+        ir["cases"][0]["id"] = "TC-NEW"
+        with tempfile.TemporaryDirectory() as directory:
+            baseline = self._write(Path(directory), ir)
+            code, stdout, _ = self._run(
+                ["assign-ids", "--baseline", str(baseline), "--id-prefix", "TC-ZC"]
+            )
+            self.assertEqual(code, 0)
+            self.assertIn("已补号 1 条：TC-ZC-001", stdout)
+            written = json.loads(baseline.read_text(encoding="utf-8"))
+        self.assertEqual(written["cases"][0]["id"], "TC-ZC-001")
+
+    def _render_assign_ids(
+        self, ir: dict, extra: tuple[str, ...] = ()
+    ) -> tuple[int, str]:
+        with tempfile.TemporaryDirectory() as directory:
+            directory_path = Path(directory)
+            baseline = self._write(directory_path, ir)
+            stderr = io.StringIO()
+            with redirect_stdout(io.StringIO()), redirect_stderr(stderr):
+                code = render_cases_main(
+                    [
+                        "--baseline",
+                        str(baseline),
+                        "--markdown",
+                        str(directory_path / "cases.md"),
+                        "--assign-ids",
+                        "--id-prefix",
+                        "TC-ZC",
+                        *extra,
+                    ]
+                )
+            return code, stderr.getvalue()
+
+    def test_render_assign_ids_without_cleanup_hints_writeback(self):
+        ir = valid_ir()
+        ir["cases"][0]["id"] = "TC-NEW"
+        ir["traceability"][0].update({"status": "待覆盖", "case_ids": []})
+
+        code, stderr = self._render_assign_ids(ir)
+        self.assertEqual(code, 0)
+        self.assertIn("提示：本次渲染分配了新 ID（TC-ZC-001）", stderr)
+        self.assertIn("assign-ids", stderr)
+
+        code, stderr = self._render_assign_ids(ir, ("--cleanup-baseline",))
+        self.assertEqual(code, 0)
+        self.assertNotIn("本次渲染分配了新 ID", stderr)
+
+    def test_render_assign_ids_hints_nothing_when_no_id_assigned(self):
+        code, stderr = self._render_assign_ids(valid_ir())
+        self.assertEqual(code, 0)
+        self.assertNotIn("本次渲染分配了新 ID", stderr)
+
+    def test_render_assign_ids_ignores_falsy_non_placeholder_id(self):
+        ir = valid_ir()
+        ir["cases"][0]["id"] = 0
+        ir["traceability"][0]["case_ids"] = ["0"]
+        code, stderr = self._render_assign_ids(ir)
+        self.assertEqual(code, 0)
+        self.assertNotIn("本次渲染分配了新 ID", stderr)
+
+    def test_render_rejects_non_iterable_cases_without_crashing(self):
+        ir = valid_ir()
+        ir["cases"] = 123
+        code, stderr = self._render_assign_ids(ir)
+        self.assertEqual(code, 1)
+        self.assertIn("cases 必须为非空数组", stderr)
+
+
 class OpenpyxlBlockedInspectTests(unittest.TestCase):
     """Scenario 7: inspect must work without openpyxl except for --excel."""
 
@@ -4129,6 +4613,97 @@ class DeadFunctionCleanupTests(unittest.TestCase):
         workbook = Workbook()
         create_excel_cases.build_info_sheet(workbook, {"generated_note": "旧备注"})
         self.assertFalse(workbook["生成说明"]["B6"].value)
+
+
+class TitleConsistencyTests(unittest.TestCase):
+    def _write(self, directory: Path, ir: dict) -> Path:
+        baseline = directory / "ir.json"
+        baseline.write_text(json.dumps(ir, ensure_ascii=False), encoding="utf-8")
+        return baseline
+
+    def test_validate_rejects_title_meta_mismatch(self):
+        ir = valid_ir()
+        ir["meta"]["release_date"] = "2026-11-25"
+        errors = validate_baseline(ir)
+        self.assertTrue(any("meta.title" in error for error in errors), errors)
+
+    def test_validate_rejects_title_mismatch_when_requirement_name_changes(self):
+        ir = valid_ir()
+        ir["meta"]["requirement_name"] = "登录"
+        errors = validate_baseline(ir)
+        self.assertTrue(any("meta.title" in error for error in errors), errors)
+
+    def test_validate_does_not_cascade_title_error_for_invalid_date(self):
+        ir = valid_ir()
+        ir["meta"]["release_date"] = "2026-02-30"
+        errors = validate_baseline(ir)
+        self.assertTrue(any("meta.release_date" in error for error in errors), errors)
+        self.assertFalse(any("meta.title" in error for error in errors), errors)
+
+    def test_validate_accepts_omitted_title_and_derives(self):
+        ir = valid_ir()
+        del ir["meta"]["title"]
+        self.assertEqual(validate_baseline(ir), [])
+
+    def test_render_blocks_title_mismatch_before_writing(self):
+        for with_excel in (False, True):
+            with self.subTest(with_excel=with_excel):
+                with tempfile.TemporaryDirectory() as directory:
+                    directory_path = Path(directory)
+                    ir = valid_ir()
+                    ir["meta"]["release_date"] = "2026-11-25"
+                    baseline = self._write(directory_path, ir)
+                    markdown = directory_path / "cases.md"
+                    excel = directory_path / "cases.xlsx"
+                    command = [
+                        sys.executable,
+                        str(ROOT / "scripts" / "render_cases.py"),
+                        "--baseline",
+                        str(baseline),
+                        "--markdown",
+                        str(markdown),
+                    ]
+                    if with_excel:
+                        command.extend(["--excel", str(excel)])
+                    result = subprocess.run(
+                        command,
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        env=subprocess_env(),
+                    )
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("meta.title", result.stderr)
+                    self.assertFalse(markdown.exists())
+                    self.assertFalse(excel.exists())
+
+    def test_render_derives_title_after_removal(self):
+        with tempfile.TemporaryDirectory() as directory:
+            directory_path = Path(directory)
+            ir = valid_ir()
+            ir["meta"]["release_date"] = "2026-11-25"
+            del ir["meta"]["title"]
+            baseline = self._write(directory_path, ir)
+            markdown = directory_path / "cases.md"
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "scripts" / "render_cases.py"),
+                    "--baseline",
+                    str(baseline),
+                    "--markdown",
+                    str(markdown),
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                env=subprocess_env(),
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(
+                "# 测试用例 - 2026-11-25 - [注册]",
+                markdown.read_text(encoding="utf-8"),
+            )
 
 
 if __name__ == "__main__":
