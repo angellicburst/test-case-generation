@@ -144,7 +144,7 @@ def valid_ir():
                 "type": "功能测试",
                 "group": "",
                 "polarity": "正向",
-                "title": "[注册模块]_[注册]_[合法手机号]_[成功]",
+                "title": "合法手机号注册成功",
                 "design_method": "等价类划分",
                 "priority": "P0",
                 "pre_operations": ["用户未注册。"],
@@ -164,7 +164,7 @@ def valid_ir_two_cases() -> dict:
     second.update(
         {
             "id": "TC-ZC-002",
-            "title": "[注册模块]_[注册]_[错误手机号]_[失败]",
+            "title": "错误手机号注册失败",
             "polarity": "反向",
             "priority": "P1",
         }
@@ -257,6 +257,56 @@ class MarkdownV2Tests(unittest.TestCase):
             V2_MARKDOWN.replace("正向-提交合法注册-P0", "正向-TC-ZC-099-提交合法注册-P0"),
             "不得包含用例 ID",
         )
+
+    def test_alternate_markers_are_rejected_and_fixed_for_multiple_items(self):
+        single_markers = ("* ", "+ ")
+        for marker in single_markers:
+            with self.subTest(kind="single", marker=marker):
+                text = V2_MARKDOWN.replace("        - 提交注册。", f"        {marker}提交注册。")
+                self.assertTrue(
+                    any("仅有一项时必须使用无序列表" in error for error in validate(text)),
+                    validate(text),
+                )
+
+        multi_markers = (("* ", "* "), ("+ ", "+ "), ("- ", "+ "))
+        for first, second in multi_markers:
+            with self.subTest(kind="multiple", first=first, second=second):
+                text = V2_MARKDOWN.replace(
+                    "        - 提交注册。",
+                    f"        {first}提交注册。\n        {second}点击保存。",
+                )
+                self.assertTrue(
+                    any("必须全部使用有序列表" in error for error in validate(text)),
+                    validate(text),
+                )
+                with tempfile.TemporaryDirectory() as directory:
+                    path = Path(directory) / "cases.md"
+                    path.write_text(text, encoding="utf-8")
+                    self.assertEqual(validate_markdown_main([str(path), "--fix"]), 0)
+                    fixed = path.read_text(encoding="utf-8")
+                self.assertIn("        1. 提交注册。", fixed)
+                self.assertIn("        2. 点击保存。", fixed)
+                self.assertEqual(validate(fixed), [])
+
+    def test_plus_marker_normalization_preserves_nested_continuation_text(self):
+        self.assertEqual(normalize_list_items(["+ 丁", "+1+1"]), ["丁", "+1+1"])
+        text = V2_MARKDOWN.replace(
+            "        - 提交注册。", "        - 提交注册。\n          +1+1"
+        )
+        parsed, errors, _ = case_baseline.parse_markdown_text(text)
+        self.assertEqual(errors, [])
+        self.assertEqual(parsed["cases"][0]["steps"], ["提交注册。；+1+1"])
+
+    def test_six_space_case_indent_requires_group_node(self):
+        case_line = "    - [ ] 正向-提交合法注册-P0"
+        text = V2_MARKDOWN.replace(case_line, "      - [ ] 正向-提交合法注册-P0")
+        _, errors, _ = case_baseline.parse_markdown_text(text)
+        self.assertTrue(any("缺少分组节点" in error for error in errors), errors)
+
+        invalid_indent = V2_MARKDOWN.replace(case_line, "  - [ ] 正向-提交合法注册-P0")
+        _, errors, _ = case_baseline.parse_markdown_text(invalid_indent)
+        self.assertTrue(any("必须为 4 或 6" in error for error in errors), errors)
+        self.assertFalse(any("缺少分组节点" in error for error in errors), errors)
 
     def test_checked_state_and_deep_heading_rejected(self):
         self._assert_error(
@@ -650,9 +700,19 @@ class ExcelV2Tests(unittest.TestCase):
         path = ROOT / "assets" / "excel-test-case-template.xlsx"
         self.assertEqual(validate_excel_file(path), [])
         workbook = load_workbook(path)
-        self.assertEqual(workbook.sheetnames, ["测试用例", "生成说明", "需求追溯"])
+        self.assertEqual(
+            workbook.sheetnames, ["测试用例", "生成说明", "需求追溯", "待确认项"]
+        )
         self.assertEqual(workbook["测试用例"]["B3"].value, "TC-SLXQ-001")
         self.assertEqual(workbook["测试用例"]["B4"].value, "TC-SLXQ-002")
+        self.assertEqual(
+            workbook["测试用例"]["C3"].value,
+            "[示例模块] 填写全部有效参数后创建成功",
+        )
+        self.assertEqual(
+            workbook["测试用例"]["C4"].value,
+            "[示例模块] 必填字段为空时保存被拦截",
+        )
         self.assertEqual(workbook["生成说明"]["B4"].value, "2")
 
     def test_sheet_layout_rules(self):
@@ -1129,7 +1189,7 @@ class RoundTripAndSyncTests(unittest.TestCase):
         third.update(
             {
                 "id": "TC-ZC-003",
-                "title": "[注册模块]_[注册]_[边界手机号]_[成功]",
+                "title": "边界手机号注册成功",
                 "design_method": "边界值分析",
             }
         )
@@ -1137,7 +1197,7 @@ class RoundTripAndSyncTests(unittest.TestCase):
         fifth.update(
             {
                 "id": "TC-ZC-005",
-                "title": "[注册模块]_[注册]_[异常手机号]_[失败]",
+                "title": "异常手机号注册失败",
                 "polarity": "反向",
                 "design_method": "错误推测法",
             }
@@ -1153,8 +1213,8 @@ class RoundTripAndSyncTests(unittest.TestCase):
             lines = markdown.read_text(encoding="utf-8").splitlines()
             lines = [
                 line.replace(
-                    "[注册模块]_[注册]_[合法手机号]_[成功]",
-                    "[注册模块]_[注册]_[合法手机号]_[提交成功]",
+                    "合法手机号注册成功",
+                    "合法手机号提交成功",
                 )
                 for line in lines
             ]
@@ -1164,7 +1224,7 @@ class RoundTripAndSyncTests(unittest.TestCase):
             start, end = self._case_block(lines, "[TC-ZC-001]")
             clone = list(lines[start:end])
             clone[0] = clone[0].replace(
-                "正向-[注册模块]_[注册]_[合法手机号]_[提交成功]-P0",
+                "正向-合法手机号提交成功-P0",
                 "反向-新增无号场景-P2",
             )
             clone = [
@@ -1218,7 +1278,7 @@ class RoundTripAndSyncTests(unittest.TestCase):
                 [sheet.cell(row, 5).value for row in range(3, 6)],
                 ["等价类划分", "等价类划分", "错误推测法"],
             )
-            self.assertEqual(sheet["C3"].value, "[注册模块]_[注册]_[合法手机号]_[提交成功]")
+            self.assertEqual(sheet["C3"].value, "[注册模块] 合法手机号提交成功")
 
     def test_sync_first_time_excel_requires_default_design_method(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1413,12 +1473,40 @@ class RoundTripAndSyncTests(unittest.TestCase):
             self.assertEqual(code, 0)
             markdown.write_text(
                 markdown.read_text(encoding="utf-8").replace(
-                    "[合法手机号]", "[非法手机号]"
+                    "合法手机号", "非法手机号"
                 ),
                 encoding="utf-8",
             )
             errors = validate_bundle(markdown_path=markdown, excel_path=excel)
         self.assertTrue(any("title 不一致" in error for error in errors), errors)
+
+    def test_bundle_blocks_module_and_metadata_differences(self):
+        mutations = (
+            ("module", lambda workbook: workbook["测试用例"].__setitem__("C3", "[其他模块] 合法手机号注册成功"), "module 不一致"),
+            ("requirement_name", lambda workbook: workbook["生成说明"].__setitem__("B2", "其他需求"), "需求名称不一致"),
+            ("release_date", lambda workbook: workbook["生成说明"].__setitem__("B3", "2026-11-25"), "上线日期不一致"),
+        )
+        for field, mutate, expected in mutations:
+            with self.subTest(field=field), tempfile.TemporaryDirectory() as directory:
+                _, _, markdown, excel = self._render(Path(directory), valid_ir())
+                workbook = load_workbook(excel)
+                mutate(workbook)
+                workbook.save(excel)
+                errors = validate_bundle(markdown_path=markdown, excel_path=excel)
+                direct_differences = case_baseline.describe_ir_differences(
+                    valid_ir(), parse_excel_to_ir(excel)[0], "Markdown", "Excel"
+                )
+            self.assertTrue(any(expected in error for error in errors), errors)
+            self.assertTrue(any(expected in error for error in direct_differences), direct_differences)
+
+    def test_bundled_assets_pass_cross_format_validation(self):
+        assets = ROOT / "assets"
+        errors = validate_bundle(
+            markdown_path=assets / "md-test-case-template.md",
+            excel_path=assets / "excel-test-case-template.xlsx",
+            baseline_path=assets / "example-cases-baseline.json",
+        )
+        self.assertEqual(errors, [])
 
     def test_bundle_coverage_only_skips_layout(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1442,6 +1530,19 @@ class CaseBaselineTests(unittest.TestCase):
         ir = valid_ir()
         self.assertEqual(validate_baseline(ir), [])
         self.assertEqual(validate_baseline(ir, require_design_method=True), [])
+
+    def test_module_and_rendered_prefix_in_title_are_rejected(self):
+        ir = valid_ir()
+        ir["cases"][0]["module"] = "模块]名称"
+        errors = validate_baseline(ir)
+        self.assertTrue(any("module 不得包含“]”" in error for error in errors), errors)
+
+        for title in ("[注册模块]", "[注册模块] 标题", "[注册模块]_标题", "[注册模块]　标题"):
+            with self.subTest(title=title):
+                ir = valid_ir()
+                ir["cases"][0]["title"] = title
+                errors = validate_baseline(ir)
+                self.assertTrue(any("title 不得包含模块前缀“[注册模块]”" in error for error in errors), errors)
 
     def test_validate_rejects_meta_violations(self):
         for mutate, expected in (
@@ -1768,7 +1869,7 @@ class CaseBaselineTests(unittest.TestCase):
             "> 用例数量: 用例 1 条\n\n"
             "- [ ] 注册模块\n\n"
             "  - [ ] 功能测试\n\n"
-            "    - [ ] 正向-[注册模块]_[注册]_[成功]-P0\n\n"
+            "    - [ ] 正向-成功-P0\n\n"
             "      > [TC-ZC-001] 追溯: TRACE-1\n\n"
             "      - 前置操作\n\n"
             "        - 用户未注册。\n\n"
@@ -1798,7 +1899,7 @@ class CaseBaselineTests(unittest.TestCase):
         cases = (
             (base.replace("- 测试数据", "- 备注"), "不支持字段"),
             (base.replace("## 需求追溯", "## 其他小节"), "缺少唯一"),
-            (base.replace("正向-[注册模块]", "正向-TC-ZC-099-[注册模块]"), "不得包含用例 ID"),
+            (base.replace("正向-合法手机号", "正向-TC-ZC-099-合法手机号"), "不得包含用例 ID"),
             (base.replace("> [TC-ZC-001] 追溯", "> 追溯"), "缺少用例 ID"),
         )
         for text, expected in cases:
@@ -1822,6 +1923,105 @@ class CaseBaselineTests(unittest.TestCase):
         self.assertEqual(case["steps"], ["提交合法手机号。"])
         self.assertEqual(case["traceability_refs"], ["TRACE-REG-001"])
         self.assertEqual(case["polarity"], "")
+
+    def test_excel_titles_with_bracket_tags_and_hyphens_round_trip_without_loss(self):
+        ir = valid_ir()
+        templates = (
+            ("TC-ZC-001", "[GET] 查询列表"),
+            ("TC-ZC-002", "[登录]_场景1"),
+            ("TC-ZC-003", "手机号-边界-场景"),
+        )
+        cases = []
+        for case_id, title in templates:
+            case = deepcopy(ir["cases"][0])
+            case.update({"id": case_id, "title": title})
+            cases.append(case)
+        ir["cases"] = cases
+        ir["traceability"][0]["case_ids"] = [case_id for case_id, _ in templates]
+
+        workbook = build_workbook_from_ir(ir)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "cases.xlsx"
+            save_workbook_atomic(workbook, path)
+            sheet = load_workbook(path)["测试用例"]
+            rendered_titles = [sheet.cell(row, 3).value for row in range(3, 6)]
+            parsed, errors, _ = parse_excel_to_ir(path)
+
+        self.assertEqual(
+            rendered_titles,
+            ["[注册模块] [GET] 查询列表", "[注册模块] [登录]_场景1", "[注册模块] 手机号-边界-场景"],
+        )
+        self.assertEqual(errors, [])
+        self.assertEqual([case["module"] for case in parsed["cases"]], ["注册模块"] * 3)
+        self.assertEqual([case["title"] for case in parsed["cases"]], [title for _, title in templates])
+
+    def test_excel_title_format_errors_do_not_cascade_to_empty_module(self):
+        def errors_for_title(title):
+            with tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "cases.xlsx"
+                save_workbook_atomic(build_workbook_from_ir(valid_ir()), path)
+                workbook = load_workbook(path)
+                workbook["测试用例"]["C3"] = title
+                workbook.save(path)
+                errors = validate_excel_file(path)
+            return errors
+
+        empty_errors = errors_for_title(None)
+        self.assertEqual(len(empty_errors), 1, empty_errors)
+        self.assertTrue(any("title 不能为空" in error for error in empty_errors), empty_errors)
+        self.assertFalse(any("module 不能为空" in error for error in empty_errors), empty_errors)
+        self.assertFalse(any("用例标题必须为“[模块] 用例标题”格式" in error for error in empty_errors), empty_errors)
+
+        for title in ("注册成功", "[模块]标题", "[] 标题", "[   ] 标题", "[模块] "):
+            with self.subTest(title=title):
+                errors = errors_for_title(title)
+                self.assertTrue(
+                    any("用例标题必须为“[模块] 用例标题”格式" in error for error in errors),
+                    errors,
+                )
+                self.assertFalse(any("module 不能为空" in error for error in errors), errors)
+
+    def test_excel_test_type_module_and_case_ids_in_titles_are_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "cases.xlsx"
+            save_workbook_atomic(build_workbook_from_ir(valid_ir()), path)
+            workbook = load_workbook(path)
+            workbook["测试用例"]["C3"] = "[功能测试] 标题"
+            workbook.save(path)
+            errors = validate_excel_file(path)
+        self.assertTrue(any("不能使用测试类型名" in error for error in errors), errors)
+
+        ir = valid_ir()
+        ir["cases"][0]["title"] = "执行 TC-ZC-001 后注册成功"
+        self.assertTrue(
+            any("不得包含用例 ID" in error for error in validate_baseline(ir)),
+            validate_baseline(ir),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "cases.xlsx"
+            save_workbook_atomic(build_workbook_from_ir(valid_ir()), path)
+            workbook = load_workbook(path)
+            workbook["测试用例"]["C3"] = "[注册模块] 执行 TC-ZC-001 后注册成功"
+            workbook.save(path)
+            errors = validate_excel_file(path)
+        self.assertTrue(any("不得包含用例 ID" in error for error in errors), errors)
+
+    def test_traceability_and_pending_sheet_titles_are_validated(self):
+        for sheet_name, title, expected in (
+            ("需求追溯", "错误标题", "需求追溯表"),
+            ("待确认项", "错误标题", "待确认项清单"),
+        ):
+            with self.subTest(sheet=sheet_name):
+                ir = pending_ir()
+                workbook = build_workbook_from_ir(ir)
+                with tempfile.TemporaryDirectory() as directory:
+                    path = Path(directory) / "cases.xlsx"
+                    save_workbook_atomic(workbook, path)
+                    edited = load_workbook(path)
+                    edited[sheet_name]["A1"] = title
+                    edited.save(path)
+                    errors = validate_excel_file(path)
+                self.assertTrue(any(expected in error for error in errors), errors)
 
     def test_validate_reads_raw_fields_before_normalizing(self):
         ir = valid_ir()
@@ -1868,7 +2068,7 @@ class CaseBaselineTests(unittest.TestCase):
             "> 用例数量: 用例 1 条\n\n"
             "- [ ] 注册模块\n\n"
             "  - [ ] 功能测试\n\n"
-            "    - [ ] 正向-[注册模块]_[成功]-P0\n\n"
+            "    - [ ] 正向-成功-P0\n\n"
             "      > [TC-ZC-001] 追溯: TRACE-1\n\n"
             "      - 前置操作\n\n"
             "        - 用户未注册。\n\n"
@@ -2312,7 +2512,7 @@ class ReviewFixTests(unittest.TestCase):
             self.assertEqual(code, 0)
             markdown.write_text(
                 markdown.read_text(encoding="utf-8").replace(
-                    "[合法手机号]", "[非法手机号]"
+                    "合法手机号", "非法手机号"
                 ),
                 encoding="utf-8",
             )
@@ -2440,7 +2640,8 @@ class ExcelV2RenderTests(unittest.TestCase):
             save_workbook_atomic(workbook, path)
             self.assertEqual(validate_excel_file(path), [])
             loaded = load_workbook(path)
-            self.assertEqual(loaded["测试用例"]["C3"].value, "-1+1")
+            self.assertEqual(loaded["测试用例"]["C3"].value, "[注册模块] -1+1")
+            self.assertEqual(loaded["测试用例"]["C3"].data_type, "s")
             self.assertEqual(loaded["测试用例"]["H3"].value, "=1+1")
             self.assertEqual(loaded["生成说明"]["B2"].value, "=1+1")
             self.assertEqual(loaded["生成说明"]["B5"].value, "=1+1")
@@ -2924,7 +3125,16 @@ class StructureWarningTests(unittest.TestCase):
                 self.assertTrue(
                     any("不能使用测试类型名" in error for error in errors), errors
                 )
-                self.assertEqual(validate_baseline(ir, require_tree_fields=False), [])
+                errors_without_tree = validate_baseline(
+                    ir, require_tree_fields=False
+                )
+                self.assertTrue(
+                    any("不能使用测试类型名" in error for error in errors_without_tree),
+                    errors_without_tree,
+                )
+        ir = valid_ir()
+        ir["cases"][0]["polarity"] = ""
+        self.assertEqual(validate_baseline(ir, require_tree_fields=False), [])
 
     def test_collect_structure_warnings_dedupes_and_tolerates_bad_items(self):
         cases = [
@@ -3510,7 +3720,7 @@ class RenderFailureHintTests(unittest.TestCase):
             )
             markdown.write_text(
                 markdown.read_text(encoding="utf-8").replace(
-                    "[合法手机号]", "[非法手机号]"
+                    "合法手机号", "非法手机号"
                 ),
                 encoding="utf-8",
             )
@@ -3754,7 +3964,7 @@ class InspectSummaryTests(unittest.TestCase):
         self.assertEqual(lines.count("--- TRACE-REG-001 ---"), 1)
         self.assertFalse(any("警告：" in line for line in lines))
 
-    def test_merged_excel_without_module_prefix_falls_back_to_ir(self):
+    def test_merged_excel_restores_module_and_matches_baseline_ir(self):
         ir = valid_ir()
         ir["cases"][0]["title"] = "合法手机号注册成功"
         with tempfile.TemporaryDirectory() as directory:
@@ -3830,37 +4040,36 @@ class InspectSummaryTests(unittest.TestCase):
         self.assertIn("类型：功能测试；设计方法：等价类划分", lines)
         self.assertFalse(any(line.startswith("工作表：") for line in lines))
 
-    def test_merged_excel_with_module_prefix_prefers_excel(self):
+    def test_single_and_merged_excel_extract_module_from_title_prefix(self):
         ir = valid_ir()
-        ir["cases"][0]["module"] = "IR模块"
-        ir["cases"][0]["title"] = "[Excel模块]_[注册]_[合法手机号]_[成功]"
         with tempfile.TemporaryDirectory() as directory:
             directory_path = Path(directory)
             _, excel = self._render(directory_path, ir)
             baseline = directory_path / "ir.json"
+            single_lines, single_errors = inspect_artifacts(excel_path=excel)
             lines, errors = inspect_artifacts(
                 excel_path=excel, baseline_path=baseline, merged=True
             )
+        self.assertEqual(single_errors, [])
+        self.assertIn("按模块：注册模块(1)", single_lines)
         self.assertEqual(errors, [])
-        self.assertIn("按模块：Excel模块(1)", lines)
+        self.assertIn("按模块：注册模块(1)", lines)
 
-    def test_merged_excel_without_prefix_and_empty_ir_reports_no_module_column(self):
+    def test_merged_excel_without_module_prefix_is_rejected(self):
         with tempfile.TemporaryDirectory() as directory:
             directory_path = Path(directory)
             ir = valid_ir()
-            ir["cases"][0]["title"] = "合法手机号注册成功"
             _, excel = self._render(directory_path, ir)
-            baseline = directory_path / "ir.json"
-            empty = valid_ir()
-            empty["cases"] = []
-            empty["traceability"] = []
-            baseline.write_text(json.dumps(empty, ensure_ascii=False), encoding="utf-8")
-            lines, errors = inspect_artifacts(
-                excel_path=excel, baseline_path=baseline, merged=True
-            )
-        self.assertEqual(errors, [])
-        self.assertIn("按模块：Excel 不含模块列（未统计）", lines)
-        self.assertTrue(any(line.startswith("警告：跨源摘要不一致（") for line in lines))
+            workbook = load_workbook(excel)
+            workbook["测试用例"]["C3"] = "合法手机号注册成功"
+            workbook.save(excel)
+            parsed, errors, _ = parse_excel_to_ir(excel)
+        self.assertEqual(parsed["cases"][0]["module"], "")
+        self.assertTrue(
+            any("用例标题必须为“[模块] 用例标题”格式" in error for error in errors),
+            errors,
+        )
+        self.assertFalse(any("module 不能为空" in error for error in errors), errors)
 
     def test_merged_is_read_only(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -3955,14 +4164,12 @@ class InspectSummaryTests(unittest.TestCase):
                     pending_block,
                 )
 
-    def test_excel_inspect_reports_missing_module_column(self):
-        ir = valid_ir()
-        ir["cases"][0]["title"] = "合法手机号注册成功"
+    def test_excel_inspect_reports_module_from_title_prefix(self):
         with tempfile.TemporaryDirectory() as directory:
-            _, excel = self._render(Path(directory), ir)
+            _, excel = self._render(Path(directory), valid_ir())
             lines, errors = inspect_artifacts(excel_path=excel)
         self.assertEqual(errors, [])
-        self.assertIn("按模块：Excel 不含模块列（未统计）", lines)
+        self.assertIn("按模块：注册模块(1)", lines)
         self.assertFalse(any("（未标注）" in line for line in lines))
 
     def test_malformed_refs_do_not_crash(self):
@@ -4030,23 +4237,21 @@ class InspectCatalogTests(unittest.TestCase):
         self.assertEqual(errors, [])
         self.assertEqual(
             self._section(lines, "=== 用例目录 ==="),
-            ["TC-ZC-001 | 注册模块 | 功能测试 | P0 | [注册模块]_[注册]_[合法手机号]_[成功]"],
+            ["TC-ZC-001 | 注册模块 | 功能测试 | P0 | 合法手机号注册成功"],
         )
         self.assertEqual(
             self._section(lines, "=== 追溯目录 ==="),
             ["TRACE-REG-001 | 已覆盖 | TC-ZC-001"],
         )
 
-    def test_excel_single_source_omits_module_column(self):
-        ir = valid_ir()
-        ir["cases"][0]["title"] = "合法手机号注册成功"
+    def test_excel_single_source_lists_fixed_five_columns(self):
         with tempfile.TemporaryDirectory() as directory:
-            _, _, excel = self._render(Path(directory), ir)
+            _, _, excel = self._render(Path(directory), valid_ir())
             lines, errors = inspect_artifacts(excel_path=excel, list_catalog=True)
         self.assertEqual(errors, [])
         self.assertEqual(
             self._section(lines, "=== 用例目录 ==="),
-            ["TC-ZC-001 | 功能测试 | P0 | 合法手机号注册成功"],
+            ["TC-ZC-001 | 注册模块 | 功能测试 | P0 | 合法手机号注册成功"],
         )
 
     def test_baseline_ir_sorts_tree_order_and_derives_case_ids(self):
@@ -4092,8 +4297,8 @@ class InspectCatalogTests(unittest.TestCase):
         self.assertEqual(
             self._section(lines, "=== 用例目录 ==="),
             [
-                "TC-ZC-001 | 注册模块 | 功能测试 | P0 | [注册模块]_[注册]_[合法手机号]_[成功]",
-                "TC-ZC-002 | 注册模块 | 功能测试 | P1 | [注册模块]_[注册]_[错误手机号]_[失败]",
+                "TC-ZC-001 | 注册模块 | 功能测试 | P0 | 合法手机号注册成功",
+                "TC-ZC-002 | 注册模块 | 功能测试 | P1 | 错误手机号注册失败",
             ],
         )
         self.assertEqual(
@@ -4101,9 +4306,8 @@ class InspectCatalogTests(unittest.TestCase):
             ["TRACE-REG-001 | 已覆盖 | TC-ZC-001、TC-ZC-002"],
         )
 
-    def test_merged_excel_fills_module_from_baseline_ir(self):
+    def test_merged_excel_module_matches_baseline_ir(self):
         ir = valid_ir()
-        ir["cases"][0]["title"] = "合法手机号注册成功"
         with tempfile.TemporaryDirectory() as directory:
             baseline, _, excel = self._render(Path(directory), ir)
             lines, errors = inspect_artifacts(
@@ -4581,7 +4785,12 @@ class DeadFunctionCleanupTests(unittest.TestCase):
         ):
             with self.subTest(module="traceability_matrix", name=name):
                 self.assertFalse(hasattr(traceability_matrix, name))
-        for name in ("V1_HEADERS", "_parse_v1_case_sheet", "_legacy_entries"):
+        for name in (
+            "V1_HEADERS",
+            "_parse_v1_case_sheet",
+            "_legacy_entries",
+            "_module_from_title",
+        ):
             with self.subTest(module="case_baseline", name=name):
                 self.assertFalse(hasattr(case_baseline, name))
 

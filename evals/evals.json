@@ -80,7 +80,7 @@
       "expectations": [
         "只编写一份临时合并 IR，包含两种格式所需字段；不手写同构副本，也不对单格式成稿做有损互转。",
         "Markdown 与 Excel 均由 render_cases.py 从同一 IR 渲染，用例 ID、追溯表与引用完全一致。",
-        "交付目录只保留 .md/.xlsx；临时 IR 通过 --cleanup-baseline 清理，不出现多余 JSON。",
+        "渲染后通过 inspect --merged 抽查无误，再执行 case_baseline.py cleanup 清理临时 IR，交付目录不出现多余 JSON。",
         "两种格式通过全量校验；双格式渲染已内置跨格式校验。"
       ]
     },
