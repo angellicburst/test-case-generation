@@ -12,6 +12,7 @@ from typing import Any
 
 from case_baseline import (
     canonical_tree_order,
+    format_excel_case_title,
     load_baseline_raw,
     normalize_baseline,
     prepare_render_ir,
@@ -41,7 +42,7 @@ V2_HEADERS = (
     "预期结果",
     "后置操作",
 )
-V2_COLUMN_WIDTHS = [22, 18, 36, 12, 18, 10, 32, 26, 44, 44, 32]
+V2_COLUMN_WIDTHS = [22, 18, 42, 12, 18, 10, 32, 26, 44, 44, 32]
 TRACE_HEADERS = ("追溯 ID", "来源", "定位", "规则", "关联用例 ID")
 TRACE_COLUMN_WIDTHS = [20, 28, 28, 64, 28]
 PENDING_HEADERS = ("追溯 ID", "来源", "定位", "未明确项", "当前测试假设", "确认问题")
@@ -177,7 +178,7 @@ def build_case_sheet_v2(
         values = [
             ", ".join(refs),
             case["id"],
-            case["title"],
+            format_excel_case_title(case["module"], case["title"]),
             case["type"],
             case["design_method"],
             case["priority"],

@@ -36,6 +36,7 @@ PLACEHOLDER_IDS = {"", "TC-NEW", "NEW"}
 ID_PATTERN = re.compile(r"^(.+?)-(\d+)$")
 ID_INVALID_PATTERN = re.compile(r"[\s,\[\]，]")
 TITLE_PATTERN = re.compile(r"^测试用例\s*-\s*(.+?)\s*-\s*\[(.+)\]\s*$")
+EXCEL_TITLE_MODULE_PATTERN = re.compile(r"^\[([^\]\r\n]+)\] ([^\r\n]+)$")
 COUNT_PATTERN = re.compile(r"^>\s*用例数量[:：]\s*用例\s*(\d+)\s*条\s*$")
 CASE_LINE_PATTERN = re.compile(r"^(\s*)- \[ \] (正向|反向)-(.+)-(P[0-4])\s*$")
 CASE_ID_IN_TITLE_PATTERN = re.compile(r"TC-[A-Z0-9]+-\d+")
@@ -302,12 +303,14 @@ def validate_baseline(
                 errors.append(f"用例 ID 重复: '{case_id}'。")
             seen_ids.add(case_id)
 
-        if require_tree_fields:
-            if not case["module"]:
-                errors.append(f"{label}（{case_id or '无 ID'}）的 module 不能为空。")
-            elif _has_newline(case["module"]):
+        if require_tree_fields and not case["module"]:
+            errors.append(f"{label}（{case_id or '无 ID'}）的 module 不能为空。")
+        if case["module"]:
+            if _has_newline(case["module"]):
                 errors.append(f"{label}（{case_id}）的 module 不得包含换行。")
-            elif case["module"] in ALLOWED_CASE_TYPES:
+            if "]" in case["module"]:
+                errors.append(f"{label}（{case_id}）的 module 不得包含“]”。")
+            if case["module"] in ALLOWED_CASE_TYPES:
                 errors.append(
                     f"{label}（{case_id or '无 ID'}）的 module 不能使用测试类型名"
                     f"“{case['module']}”，请填写具体业务功能模块名"
@@ -332,6 +335,8 @@ def validate_baseline(
         if not title:
             errors.append(f"{label}（{case_id}）的 title 不能为空。")
         else:
+            if case["module"] and title.startswith(f"[{case['module']}]"):
+                errors.append(f"{label}（{case_id}）的 title 不得包含模块前缀“[{case['module']}]”。")
             if _has_newline(title):
                 errors.append(f"{label}（{case_id}）的 title 不得包含换行。")
             elif title.startswith(("正向-", "反向-")):
@@ -425,6 +430,7 @@ def validate_baseline(
 
 CASE_COMPARE_FIELDS = (
     "id",
+    "module",
     "title",
     "type",
     "priority",
@@ -436,7 +442,7 @@ CASE_COMPARE_FIELDS = (
     "post_operations",
     "traceability_refs",
 )
-TREE_COMPARE_FIELDS = ("module", "group", "polarity")
+TREE_COMPARE_FIELDS = ("group", "polarity")
 TRACE_COMPARE_FIELDS = ("source", "location", "rule", "issue", "assumption", "question")
 
 
@@ -1213,9 +1219,18 @@ def _sheet_headers(ws: Any, row: int, count: int) -> tuple[str, ...]:
     return tuple(_cell_text(ws.cell(row=row, column=column).value) for column in range(1, count + 1))
 
 
-def _module_from_title(title: str) -> str:
-    match = re.match(r"^\[([^\]]+)\]", title)
-    return match.group(1).strip() if match else ""
+def format_excel_case_title(module: str, title: str) -> str:
+    return f"[{module}] {title}"
+
+
+def split_excel_case_title(raw_title: str) -> tuple[str, str]:
+    match = EXCEL_TITLE_MODULE_PATTERN.match(raw_title)
+    if not match:
+        return "", raw_title
+    module, title = (part.strip() for part in match.groups())
+    if not module or not title:
+        return "", raw_title
+    return module, title
 
 
 def _parse_info_sheet(workbook: Any, errors: list[str]) -> dict[str, Any]:
@@ -1265,11 +1280,17 @@ def _parse_v2_case_sheet(
             parse_trace_id_list(_cell_text(values[0])) if _cell_text(values[0]) else ([], [])
         )
         errors.extend(f"主工作表第 {row} 行：{message}" for message in trace_errors)
-        title = _cell_text(values[2])
+        raw_title = _cell_text(values[2])
+        module, title = split_excel_case_title(raw_title) if raw_title else ("", "")
+        if raw_title and not module:
+            errors.append(
+                f"主工作表第 {row} 行：用例标题必须为“[模块] 用例标题”格式。"
+            )
+            title = raw_title
         cases.append(
             {
                 "id": _cell_text(values[1]),
-                "module": _module_from_title(title),
+                "module": module,
                 "type": _cell_text(values[3]),
                 "group": "",
                 "polarity": "",
@@ -1489,7 +1510,7 @@ def merge_artifacts_to_ir(
             if not case["design_method"]:
                 case["design_method"] = counterpart["design_method"]
         else:
-            for field in ("module", "group", "polarity"):
+            for field in ("group", "polarity"):
                 if not case[field] and counterpart.get(field):
                     case[field] = counterpart[field]
             # Markdown is authoritative when it is primary: a field deleted there
@@ -1616,28 +1637,18 @@ def _trace_detail_lines(entry: dict[str, Any], trace_id: str) -> list[str]:
 
 def _catalog_case_lines(
     cases: list[dict[str, Any]],
-    module_fallback: dict[str, str] | None = None,
     sort_tree: bool = False,
 ) -> list[str]:
     ordered = canonical_tree_order(cases) if sort_tree else cases
-    fallback = module_fallback or {}
-    resolved = [
-        (_text(case.get("module")) or fallback.get(_text(case.get("id")), ""), case)
-        for case in ordered
-    ]
-    with_module = any(module for module, _case in resolved)
     lines = ["=== 用例目录 ==="]
-    for module, case in resolved:
-        cells = [_text(case.get("id"))]
-        if with_module:
-            cells.append(module)
-        cells.extend(
-            [
-                _text(case.get("type")),
-                _text(case.get("priority")),
-                _text(case.get("title")),
-            ]
-        )
+    for case in ordered:
+        cells = [
+            _text(case.get("id")),
+            _text(case.get("module")),
+            _text(case.get("type")),
+            _text(case.get("priority")),
+            _text(case.get("title")),
+        ]
         lines.append(" | ".join(cells))
     return lines
 
@@ -1717,16 +1728,13 @@ def _inspect_summary(
 
     modules = Counter(case.get("module", "") for case in cases)
     types = Counter(case.get("type", "") for case in cases)
-    if source == "Excel" and modules and not any(modules):
-        lines.append("按模块：Excel 不含模块列（未统计）")
-    else:
-        lines.append(
-            "按模块："
-            + (
-                "、".join(f"{name or '（未标注）'}({count})" for name, count in modules.items())
-                or "（无）"
-            )
+    lines.append(
+        "按模块："
+        + (
+            "、".join(f"{name or '（未标注）'}({count})" for name, count in modules.items())
+            or "（无）"
         )
+    )
     lines.append(
         "按类型："
         + ("、".join(f"{name or '（未标注）'}({count})" for name, count in types.items()) or "（无）")
@@ -1812,41 +1820,16 @@ def _merged_sources(
     lines.append(f"用例总数：{len(cases)}")
     lines.append(f"用例 ID：{_format_id_list([case.get('id', '') for case in cases])}")
 
-    module_source: tuple[str, Counter] | None = None
-    for name, ir in sources:
-        modules = Counter(
-            case.get("module", "")
-            for case in ir.get("cases") or []
-            if isinstance(case, dict)
-        )
-        if not modules:
-            continue
-        if name == "Excel" and not any(modules):
-            continue
-        module_source = (name, modules)
-        break
-    if module_source is None:
-        module_source = (
-            primary_name,
-            Counter(case.get("module", "") for case in cases),
-        )
-    if (
-        module_source[0] == "Excel"
-        and module_source[1]
-        and not any(module_source[1])
-    ):
-        lines.append("按模块：Excel 不含模块列（未统计）")
-    else:
-        lines.append(
-            "按模块："
-            + (
-                "、".join(
-                    f"{name or '（未标注）'}({count})"
-                    for name, count in module_source[1].items()
-                )
-                or "（无）"
+    modules = Counter(case.get("module", "") for case in cases)
+    lines.append(
+        "按模块："
+        + (
+            "、".join(
+                f"{name or '（未标注）'}({count})" for name, count in modules.items()
             )
+            or "（无）"
         )
+    )
     types = Counter(case.get("type", "") for case in cases)
     lines.append(
         "按类型："
@@ -1906,22 +1889,10 @@ def _merged_sources(
         lines.append("警告：跨源摘要不一致（" + "、".join(differing) + "）。")
 
     if list_catalog:
-        module_fallback: dict[str, str] | None = None
-        if primary_name == "Excel":
-            baseline_ir = next(
-                (ir for name, ir in sources if name == "Baseline IR"), None
-            )
-            if baseline_ir is not None:
-                module_fallback = {
-                    _text(case.get("id")): _text(case.get("module"))
-                    for case in baseline_ir.get("cases") or []
-                    if isinstance(case, dict) and _text(case.get("id"))
-                }
         lines.append("")
         lines.extend(
             _catalog_case_lines(
                 cases,
-                module_fallback=module_fallback,
                 sort_tree=primary_name == "Baseline IR",
             )
         )
