@@ -17,6 +17,7 @@ from case_baseline import (
     normalize_baseline,
     prepare_render_ir,
     validate_baseline,
+    validate_sheet_name,
 )
 from validation_utils import (
     configure_utf8_stdio,
@@ -47,7 +48,6 @@ TRACE_HEADERS = ("追溯 ID", "来源", "定位", "规则", "关联用例 ID")
 TRACE_COLUMN_WIDTHS = [20, 28, 28, 64, 28]
 PENDING_HEADERS = ("追溯 ID", "来源", "定位", "未明确项", "当前测试假设", "确认问题")
 PENDING_COLUMN_WIDTHS = [20, 26, 26, 32, 32, 36]
-RESERVED_SHEET_NAMES = ("生成说明", "需求追溯", "待确认项")
 INFO_LABELS = ("需求名称", "上线日期", "用例数量", "覆盖范围", "补充说明")
 
 
@@ -309,8 +309,9 @@ def build_workbook_from_ir(ir: dict[str, Any], sheet_name: str | None = None) ->
     resolved_sheet = (
         str(sheet_name).strip() if sheet_name else ""
     ) or meta["sheet_name"]
-    if resolved_sheet in RESERVED_SHEET_NAMES:
-        raise ValueError(f"工作表名不得使用保留名: {'、'.join(RESERVED_SHEET_NAMES)}。")
+    sheet_errors = validate_sheet_name(resolved_sheet, label="主工作表名")
+    if sheet_errors:
+        raise ValueError("；".join(sheet_errors))
 
     try:
         from openpyxl import Workbook

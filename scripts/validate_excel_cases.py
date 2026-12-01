@@ -11,11 +11,11 @@ from typing import Any
 
 from case_baseline import (
     INFO_LABELS,
-    RESERVED_SHEET_NAMES,
     TITLE_PATTERN,
     V2_HEADERS,
     parse_excel_to_ir,
     validate_baseline,
+    validate_sheet_name,
 )
 from validation_utils import configure_utf8_stdio, is_valid_date_or_placeholder
 
@@ -113,6 +113,13 @@ def validate_info_sheet(workbook: Any, expected_count: int) -> list[str]:
             if "[待确认]" in values[label]:
                 errors.append(f"生成说明字段“{label}”不得包含 [待确认] 标记。")
 
+    if all(len(label_rows[label]) == 1 for label in INFO_LABELS):
+        actual_rows = [label_rows[label][0] for label in INFO_LABELS]
+        if actual_rows != [2, 3, 4, 5, 6]:
+            errors.append(
+                "生成说明第 2–6 行必须依次为 需求名称、上线日期、用例数量、覆盖范围、补充说明。"
+            )
+
     for label in REQUIRED_INFO_LABELS:
         if label in values and not values[label]:
             errors.append(f"生成说明字段“{label}”不能为空。")
@@ -135,6 +142,15 @@ def validate_info_sheet(workbook: Any, expected_count: int) -> list[str]:
         for column in (1, 2):
             if info.cell(row=row, column=column).data_type == "f":
                 errors.append(f"生成说明第 {row} 行包含公式，必须使用纯文本。")
+    for row in range(2, (info.max_row or 0) + 1):
+        label = _cell_text(info.cell(row=row, column=1).value)
+        value = _cell_text(info.cell(row=row, column=2).value)
+        if not label and not value:
+            continue
+        if label not in INFO_LABELS:
+            errors.append(
+                f"生成说明第 {row} 行存在未知字段或多余内容，第 2–6 行只允许固定 5 个说明字段。"
+            )
     for row in range(1, (info.max_row or 0) + 1):
         for column in range(3, (info.max_column or 0) + 1):
             value = info.cell(row=row, column=column).value
@@ -187,6 +203,10 @@ def validate_excel_file(file_path: Path, sheet_name: str = "测试用例") -> li
     if not file_path.is_file():
         return [f"文件不存在: {file_path}"]
 
+    sheet_name_errors = validate_sheet_name(sheet_name, label="主工作表名")
+    if sheet_name_errors:
+        return sheet_name_errors
+
     try:
         from openpyxl import load_workbook
     except ImportError:
@@ -200,8 +220,6 @@ def validate_excel_file(file_path: Path, sheet_name: str = "测试用例") -> li
     except Exception as exc:
         return [f"无法读取 Excel 文件: {exc}"]
 
-    if sheet_name in RESERVED_SHEET_NAMES:
-        return [f"主工作表名不得使用保留名: {sheet_name}。"]
     if sheet_name not in workbook.sheetnames:
         return [
             f"工作簿中缺少名为“{sheet_name}”的工作表，当前包含: {workbook.sheetnames}"

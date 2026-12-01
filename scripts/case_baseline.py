@@ -33,6 +33,7 @@ from validation_utils import (
 SCHEMA_VERSION = "2.0"
 REQUIREMENTS_FILE = Path(__file__).resolve().parents[1] / "requirements.txt"
 RESERVED_SHEET_NAMES = ("生成说明", "需求追溯", "待确认项")
+SHEET_NAME_INVALID_PATTERN = re.compile(r"[:\\/?*\[\]\r\n]")
 PLACEHOLDER_IDS = {"", "TC-NEW", "NEW"}
 ID_PATTERN = re.compile(r"^(.+?)-(\d+)$")
 ID_INVALID_PATTERN = re.compile(r"[\s,\[\]，]")
@@ -116,6 +117,21 @@ def normalize_meta(raw: Any) -> dict[str, Any]:
     }
 
 
+def validate_sheet_name(name: str, label: str = "工作表名") -> list[str]:
+    if not isinstance(name, str) or not name.strip():
+        return [f"{label}不能为空。"]
+    errors: list[str] = []
+    if name in RESERVED_SHEET_NAMES:
+        errors.append(f"{label}不得使用保留名: {'、'.join(RESERVED_SHEET_NAMES)}。")
+    if len(name) > 31:
+        errors.append(f"{label}长度不得超过 31 个字符。")
+    if SHEET_NAME_INVALID_PATTERN.search(name):
+        errors.append(f"{label}不得包含非法字符 : \\ / ? * [ ] 或换行。")
+    if name.startswith("'") or name.endswith("'"):
+        errors.append(f"{label}不得以单引号开头或结尾。")
+    return errors
+
+
 def normalize_case(raw: Any) -> dict[str, Any]:
     case = raw if isinstance(raw, dict) else {}
     refs = case.get("traceability_refs")
@@ -197,6 +213,15 @@ def validate_baseline(
     if not isinstance(payload, dict):
         return ["IR 根节点必须是对象。"]
 
+    if "schema_version" in payload and (
+        not isinstance(payload["schema_version"], str)
+        or payload["schema_version"] != SCHEMA_VERSION
+    ):
+        errors.append(
+            f"schema_version 必须为字符串 \"{SCHEMA_VERSION}\"，"
+            f"实际为 {payload['schema_version']!r}。"
+        )
+
     raw_meta = payload.get("meta")
     if isinstance(raw_meta, dict) and "case_count" in raw_meta:
         errors.append("meta.case_count 不得填写，用例数量按 cases 长度自动计算。")
@@ -226,10 +251,7 @@ def validate_baseline(
             f"标准标题为「测试用例 - {meta['release_date']} - [{meta['requirement_name']}]」；"
             "可同步更新或删除 meta.title 由脚本自动拼接。"
         )
-    if meta["sheet_name"] in RESERVED_SHEET_NAMES:
-        errors.append(
-            f"meta.sheet_name 不得使用保留名: {'、'.join(RESERVED_SHEET_NAMES)}。"
-        )
+    errors.extend(validate_sheet_name(meta["sheet_name"], label="meta.sheet_name"))
     if _contains_marker(payload.get("meta")):
         errors.append("meta 不得保留 [待确认] 标记，请改为待确认条目。")
     if _contains_marker(payload.get("traceability")):
@@ -876,6 +898,18 @@ def _parse_fields(
         if item and indent == field_indent + 2:
             fields[current].append(item.group(1).strip())
             continue
+        if field_indent < indent < field_indent + 2:
+            errors.append(
+                f"第 {line_no} 行：字段“{current}”下的内容缩进不足（列表项应为 "
+                f"{field_indent + 2} 个空格，续行至少为 {field_indent + 4} 个空格）。"
+            )
+            continue
+        if indent == field_indent + 3 and item:
+            errors.append(
+                f"第 {line_no} 行：字段“{current}”下的列表项缩进错误（直接列表项应为 "
+                f"{field_indent + 2} 个空格，嵌套子项至少为 {field_indent + 4} 个空格）。"
+            )
+            continue
 
         continuation = re.sub(r"^[>\-*]\s*", "", stripped).strip()
         if not continuation:
@@ -1054,6 +1088,46 @@ def parse_markdown_text(
         tree_lines = lines[: separators[0]]
         trace_lines = lines[separators[0] + 1 :]
 
+    first_non_empty_idx = next(
+        (index for index, line in enumerate(tree_lines) if line.strip()), None
+    )
+    title_idx = next(
+        (
+            index
+            for index, line in enumerate(tree_lines)
+            if (title_match := re.match(r"^#\s+(.+?)\s*$", line))
+            and title_match.group(1).strip()
+        ),
+        None,
+    )
+    first_body_idx = next(
+        (
+            index
+            for index, line in enumerate(tree_lines)
+            if re.match(r"^- \[ \] .+", line)
+            and _indent_of(line) == 0
+        ),
+        None,
+    )
+    declared_count_indices = [
+        index for index, line in enumerate(tree_lines) if COUNT_PATTERN.match(line.strip())
+    ]
+    if (
+        title_idx is not None
+        and first_non_empty_idx is not None
+        and title_idx != first_non_empty_idx
+    ):
+        errors.append(
+            f"第 {title_idx + 1} 行：一级标题必须位于文档首行（首个非空行）。"
+        )
+    for count_idx in declared_count_indices:
+        if (title_idx is not None and count_idx < title_idx) or (
+            first_body_idx is not None and count_idx > first_body_idx
+        ):
+            errors.append(
+                f"第 {count_idx + 1} 行：用例数量声明必须位于一级标题之后、首个模块节点之前。"
+            )
+
     title = ""
     for raw in tree_lines:
         match = re.match(r"^#\s+(.+?)\s*$", raw)
@@ -1073,11 +1147,10 @@ def parse_markdown_text(
         meta["title"] = title
         meta["requirement_name"] = title
 
-    declared_counts: list[int] = []
-    for raw in tree_lines:
-        match = COUNT_PATTERN.match(raw.strip())
-        if match:
-            declared_counts.append(int(match.group(1)))
+    declared_counts = [
+        int(COUNT_PATTERN.match(tree_lines[index].strip()).group(1))
+        for index in declared_count_indices
+    ]
 
     cases: list[dict[str, Any]] = []
     module = ""
@@ -1086,9 +1159,12 @@ def parse_markdown_text(
     module_nodes: list[tuple[str, int]] = []
     type_nodes: list[tuple[str, str, int]] = []
     group_nodes: list[tuple[str, str, str, int]] = []
-    used_modules: set[str] = set()
-    used_types: set[tuple[str, str]] = set()
-    used_groups: set[tuple[str, str, str]] = set()
+    used_module_lines: set[int] = set()
+    used_type_lines: set[int] = set()
+    used_group_lines: set[int] = set()
+    current_module_line: int | None = None
+    current_type_line: int | None = None
+    current_group_line: int | None = None
     title_line_no: int | None = None
     index = 0
     while index < len(tree_lines):
@@ -1130,6 +1206,7 @@ def parse_markdown_text(
                 errors.append(f"第 {line_no} 行：用例之前缺少功能模块或一级测试类型节点。")
             if case_indent == 4:
                 group = ""
+                current_group_line = None
             elif case_indent == 6 and not group:
                 errors.append(
                     f"第 {line_no} 行：用例缩进为 6 个空格但之前缺少分组节点"
@@ -1223,10 +1300,12 @@ def parse_markdown_text(
                     "traceability_refs": refs,
                 }
             )
-            used_modules.add(module)
-            used_types.add((module, type_name))
-            if case_group:
-                used_groups.add((module, type_name, case_group))
+            if current_module_line is not None:
+                used_module_lines.add(current_module_line)
+            if current_type_line is not None:
+                used_type_lines.add(current_type_line)
+            if case_group and current_group_line is not None:
+                used_group_lines.add(current_group_line)
             index = end
             continue
 
@@ -1239,17 +1318,23 @@ def parse_markdown_text(
                 type_name = ""
                 group = ""
                 module_nodes.append((name, line_no))
+                current_module_line = line_no
+                current_type_line = None
+                current_group_line = None
             elif indent == 2:
                 if not module:
                     errors.append(f"第 {line_no} 行：一级测试类型之前缺少功能模块节点。")
                 type_name = name
                 group = ""
                 type_nodes.append((module, name, line_no))
+                current_type_line = line_no
+                current_group_line = None
             elif indent == 4:
                 if not type_name:
                     errors.append(f"第 {line_no} 行：分组之前缺少一级测试类型节点。")
                 group = name
                 group_nodes.append((module, type_name, name, line_no))
+                current_group_line = line_no
             else:
                 errors.append(f"第 {line_no} 行：任务树层级必须为 0/2/4 个空格。")
             index += 1
@@ -1258,14 +1343,14 @@ def parse_markdown_text(
         errors.append(f"第 {line_no} 行：无法识别的任务树内容：{stripped[:30]}")
         index += 1
 
-    for name, node_line in module_nodes:
-        if name not in used_modules:
-            errors.append(f"第 {node_line} 行：功能模块“{name}”下没有任何用例。")
-    for module_name, type_value, node_line in type_nodes:
-        if (module_name, type_value) not in used_types:
+    for _name, node_line in module_nodes:
+        if node_line not in used_module_lines:
+            errors.append(f"第 {node_line} 行：功能模块“{_name}”下没有任何用例。")
+    for _module_name, type_value, node_line in type_nodes:
+        if node_line not in used_type_lines:
             errors.append(f"第 {node_line} 行：测试类型“{type_value}”下没有任何用例。")
-    for module_name, type_value, group_name, node_line in group_nodes:
-        if (module_name, type_value, group_name) not in used_groups:
+    for _module_name, _type_value, group_name, node_line in group_nodes:
+        if node_line not in used_group_lines:
             errors.append(f"第 {node_line} 行：分组“{group_name}”下没有任何用例。")
 
     if not declared_counts:
@@ -1771,9 +1856,16 @@ def _case_detail_lines(
     case_id: str,
     design_method: str,
     design_method_hint: str,
+    group_hint: str = "（无）",
+    polarity_hint: str = "（空）",
 ) -> list[str]:
     lines = [f"--- {case_id} ---"]
     lines.append(f"标题：{case.get('title', '')}")
+    lines.append(
+        f"模块：{_text(case.get('module')) or '（空）'}；"
+        f"分组：{_text(case.get('group')) or group_hint or '（无）'}；"
+        f"极性：{_text(case.get('polarity')) or polarity_hint or '（空）'}"
+    )
     lines.append(
         f"类型：{case.get('type', '')}；设计方法：{design_method or design_method_hint}"
     )
@@ -1892,8 +1984,9 @@ def _inspect_summary(
     meta = ir.get("meta") or {}
     cases = [case for case in ir.get("cases") or [] if isinstance(case, dict)]
     entries = [entry for entry in ir.get("traceability") or [] if isinstance(entry, dict)]
-    covered = [entry for entry in entries if entry.get("status") == "已覆盖"]
-    pending = [entry for entry in entries if entry.get("status") == "待确认"]
+    covered = [entry for entry in entries if _text(entry.get("status")) == "已覆盖"]
+    draft = [entry for entry in entries if _text(entry.get("status")) == "待覆盖"]
+    pending = [entry for entry in entries if _text(entry.get("status")) == "待确认"]
 
     lines = [f"=== {source} ==="]
     lines.append(f"需求名称：{meta.get('requirement_name') or '（空）'}")
@@ -1922,7 +2015,13 @@ def _inspect_summary(
         "按类型："
         + ("、".join(f"{name or '（未标注）'}({count})" for name, count in types.items()) or "（无）")
     )
-    lines.append(f"已覆盖追溯：{len(covered)} 条；待确认：{len(pending)} 条")
+    if draft:
+        lines.append(
+            f"已覆盖追溯：{len(covered)} 条；待覆盖（起草态）：{len(draft)} 条；"
+            f"待确认：{len(pending)} 条"
+        )
+    else:
+        lines.append(f"已覆盖追溯：{len(covered)} 条；待确认：{len(pending)} 条")
     if pending:
         for entry in pending:
             lines.append(_pending_summary_line(entry))
@@ -1953,7 +2052,22 @@ def _inspect_summary(
                 lines.append(f"未找到用例: {wanted}")
                 continue
             lines.extend(
-                _case_detail_lines(case, wanted, case.get("design_method") or "", hint)
+                _case_detail_lines(
+                    case,
+                    wanted,
+                    case.get("design_method") or "",
+                    hint,
+                    group_hint=(
+                        "Excel 不含分组（以 Markdown/IR 为准）"
+                        if source == "Excel"
+                        else "（无）"
+                    ),
+                    polarity_hint=(
+                        "Excel 不含极性（以 Markdown/IR 为准）"
+                        if source == "Excel"
+                        else "（空）"
+                    ),
+                )
             )
 
     if trace_ids:
@@ -2032,13 +2146,20 @@ def _merged_sources(
     if entry_source is None:
         entry_source = (primary_name, [])
     entries = entry_source[1]
-    covered = [entry for entry in entries if entry.get("status") == "已覆盖"]
-    pending = [entry for entry in entries if entry.get("status") == "待确认"]
-    lines.append(f"已覆盖追溯：{len(covered)} 条；待确认：{len(pending)} 条")
+    covered = [entry for entry in entries if _text(entry.get("status")) == "已覆盖"]
+    draft = [entry for entry in entries if _text(entry.get("status")) == "待覆盖"]
+    pending = [entry for entry in entries if _text(entry.get("status")) == "待确认"]
+    if entry_source[0] == "Baseline IR" and draft:
+        lines.append(
+            f"已覆盖追溯：{len(covered)} 条；待覆盖（起草态）：{len(draft)} 条；"
+            f"待确认：{len(pending)} 条"
+        )
+    else:
+        lines.append(f"已覆盖追溯：{len(covered)} 条；待确认：{len(pending)} 条")
     for entry in pending:
         lines.append(_pending_summary_line(entry))
 
-    def signatures(ir: dict[str, Any]) -> dict[str, Any]:
+    def signatures(name: str, ir: dict[str, Any]) -> dict[str, Any]:
         ir_cases = [
             case for case in ir.get("cases") or [] if isinstance(case, dict)
         ]
@@ -2048,20 +2169,33 @@ def _merged_sources(
             if isinstance(entry, dict)
         ]
         meta = ir.get("meta") or {}
+        referenced_trace_ids: set[str] = set()
+        for case in ir_cases:
+            refs = case.get("traceability_refs")
+            if isinstance(refs, (list, tuple)):
+                referenced_trace_ids.update(_text(ref) for ref in refs if _text(ref))
+        covered_count = sum(
+            1
+            for entry in ir_entries
+            if _text(entry.get("status")) == "已覆盖"
+            or (
+                name == "Baseline IR"
+                and _text(entry.get("status")) == "待覆盖"
+                and _text(entry.get("id")) in referenced_trace_ids
+            )
+        )
         return {
             "需求名称": meta.get("requirement_name") or "",
             "上线日期": meta.get("release_date") or "",
             "用例总数": len(ir_cases),
             "用例 ID": sorted(str(case.get("id", "")) for case in ir_cases),
-            "已覆盖追溯数": len(
-                [entry for entry in ir_entries if entry.get("status") == "已覆盖"]
-            ),
+            "已覆盖追溯数": covered_count,
             "待确认数": len(
-                [entry for entry in ir_entries if entry.get("status") == "待确认"]
+                [entry for entry in ir_entries if _text(entry.get("status")) == "待确认"]
             ),
         }
 
-    per_source = [signatures(ir) for _name, ir in sources]
+    per_source = [signatures(name, ir) for name, ir in sources]
     base = per_source[0]
     differing = [
         field
@@ -2110,9 +2244,45 @@ def _merged_sources(
             if case is None:
                 lines.append(f"未找到用例: {wanted}")
                 continue
+            resolved_group = _text(case.get("group"))
+            resolved_polarity = _text(case.get("polarity"))
+            found_in_non_excel_source = False
+            for _name, ir in sources:
+                match = next(
+                    (
+                        candidate
+                        for candidate in ir.get("cases") or []
+                        if isinstance(candidate, dict) and _text(candidate.get("id")) == wanted
+                    ),
+                    None,
+                )
+                if match is None:
+                    continue
+                if _name in ("Markdown", "Baseline IR"):
+                    found_in_non_excel_source = True
+                resolved_group = resolved_group or _text(match.get("group"))
+                resolved_polarity = resolved_polarity or _text(match.get("polarity"))
+            excel_only = primary_name == "Excel" and not found_in_non_excel_source
             lines.extend(
                 _case_detail_lines(
-                    case, wanted, design_methods.get(wanted, ""), "（空）"
+                    {
+                        **case,
+                        "group": resolved_group,
+                        "polarity": resolved_polarity,
+                    },
+                    wanted,
+                    design_methods.get(wanted, ""),
+                    "（空）",
+                    group_hint=(
+                        "Excel 不含分组（其他源无此用例）"
+                        if excel_only and not resolved_group
+                        else "（无）"
+                    ),
+                    polarity_hint=(
+                        "Excel 不含极性（其他源无此用例）"
+                        if excel_only and not resolved_polarity
+                        else "（空）"
+                    ),
                 )
             )
 
