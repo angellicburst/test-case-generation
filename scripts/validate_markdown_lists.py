@@ -11,8 +11,9 @@ from typing import Any
 
 from case_baseline import (
     describe_ir_differences,
-    load_baseline,
+    load_baseline_raw,
     parse_markdown_text,
+    prepare_baseline_for_comparison,
     validate_baseline,
 )
 from validation_utils import FileLockedError, configure_utf8_stdio, write_text_atomic
@@ -94,11 +95,20 @@ def validate(text: str, baseline: dict[str, Any] | None = None) -> list[str]:
     errors.extend(validate_baseline(ir))
     errors.extend(_list_format_errors(text.splitlines()))
     if baseline is not None:
-        errors.extend(
-            describe_ir_differences(
-                baseline, ir, "基线 IR", "Markdown", include_design_method=False
-            )
+        prepared_baseline, baseline_errors = prepare_baseline_for_comparison(
+            baseline, require_design_method=False
         )
+        errors.extend(baseline_errors)
+        if not baseline_errors:
+            errors.extend(
+                describe_ir_differences(
+                    prepared_baseline,
+                    ir,
+                    "基线 IR",
+                    "Markdown",
+                    include_design_method=False,
+                )
+            )
     return list(dict.fromkeys(errors))
 
 
@@ -170,9 +180,12 @@ def main(argv: list[str] | None = None) -> int:
     baseline = None
     if args.baseline is not None:
         try:
-            baseline = load_baseline(args.baseline)
+            baseline = load_baseline_raw(args.baseline)
         except ValueError as exc:
             print(str(exc), file=sys.stderr)
+            return 1
+        if not isinstance(baseline, dict):
+            print("IR 根节点必须是对象。", file=sys.stderr)
             return 1
 
     if args.fix:

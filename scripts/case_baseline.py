@@ -702,6 +702,76 @@ def prepare_render_ir(
     return ir, [], warnings
 
 
+def _iter_raw_traceability_entries(raw: dict[str, Any]) -> list[dict[str, Any]]:
+    raw_entries = raw.get("traceability")
+    if isinstance(raw_entries, dict):
+        entries = raw_entries.values()
+    elif isinstance(raw_entries, (list, tuple)):
+        entries = raw_entries
+    else:
+        return []
+    return [entry for entry in entries if isinstance(entry, dict)]
+
+
+def prepare_baseline_for_comparison(
+    raw: Any, require_design_method: bool = False
+) -> tuple[dict[str, Any], list[str]]:
+    """Validate and canonicalize a final or draft IR for artifact comparison."""
+    if not isinstance(raw, dict):
+        return {}, ["IR 根节点必须是对象。"]
+
+    raw_entries = _iter_raw_traceability_entries(raw)
+    is_draft = any(
+        _text(entry.get("status")) != "待确认"
+        and (
+            _text(entry.get("status")) == "待覆盖"
+            or not entry.get("case_ids")
+        )
+        for entry in raw_entries
+    )
+    if not is_draft:
+        errors = validate_baseline(raw, require_design_method=require_design_method)
+        if errors:
+            return {}, errors
+        ir = normalize_baseline(raw)
+        ir["cases"] = canonical_tree_order(ir["cases"])
+        return ir, []
+
+    ir, errors, _warnings = prepare_render_ir(
+        raw, assign_ids=False, require_design_method=require_design_method
+    )
+    if errors:
+        return {}, errors
+
+    settled_entries = {
+        _text(entry.get("id")): entry
+        for entry in ir["traceability"]
+        if isinstance(entry, dict) and _text(entry.get("id"))
+    }
+    mismatch_errors: list[str] = []
+    for entry in raw_entries:
+        if _text(entry.get("status")) != "已覆盖":
+            continue
+        raw_case_ids = entry.get("case_ids")
+        if not isinstance(raw_case_ids, (list, tuple)):
+            continue
+        declared_ids = [_text(case_id) for case_id in raw_case_ids if _text(case_id)]
+        if not declared_ids:
+            continue
+        trace_id = _text(entry.get("id"))
+        settled = settled_entries.get(trace_id)
+        if settled is None:
+            continue
+        diff = describe_traceability_mismatch(declared_ids, settled.get("case_ids"))
+        if diff:
+            mismatch_errors.append(
+                f"追溯条目 '{trace_id}' 的关联用例与正文引用不一致：{diff}"
+            )
+    if mismatch_errors:
+        return {}, mismatch_errors
+    return ir, []
+
+
 def renumber_cases(
     cases: list[dict[str, Any]],
     traceability: Any,
@@ -833,6 +903,12 @@ def _parse_covered_table(
         if len(row) < len(COVERED_HEADERS):
             errors.append(f"需求追溯表第 {row_index + 1} 行列数不足，应为 5 列。")
             continue
+        if len(row) > len(COVERED_HEADERS):
+            errors.append(
+                f"需求追溯表第 {row_index + 1} 行列数过多（共 {len(row)} 列），"
+                "应为 5 列（单元格含字面量 `|` 时须转义为 `\\|`）。"
+            )
+            continue
         trace_id, source, location, rule, case_text = row[:5]
         case_ids, case_errors = parse_trace_id_list(case_text) if case_text.strip() else ([], [])
         errors.extend(f"需求追溯表“{trace_id}”：{message}" for message in case_errors)
@@ -856,6 +932,12 @@ def _parse_pending_table(rows: list[list[str]], errors: list[str]) -> list[dict[
             continue
         if len(row) < len(PENDING_HEADERS):
             errors.append(f"待确认项第 {row_index + 1} 行列数不足，应为 6 列。")
+            continue
+        if len(row) > len(PENDING_HEADERS):
+            errors.append(
+                f"待确认项第 {row_index + 1} 行列数过多（共 {len(row)} 列），"
+                "应为 6 列（单元格含字面量 `|` 时须转义为 `\\|`）。"
+            )
             continue
         trace_id, source, location, issue, assumption, question = row[:6]
         entries.append(
@@ -935,11 +1017,12 @@ def _parse_traceability_section(
             errors.append("需求追溯表格缺少标准分隔行。")
             continue
         before = len(entries)
+        errors_before = len(errors)
         if section == "covered":
             entries.extend(_parse_covered_table(rows[2:], errors))
         else:
             entries.extend(_parse_pending_table(rows[2:], errors))
-        if len(entries) == before:
+        if len(entries) == before and len(errors) == errors_before:
             label = "需求追溯表" if section == "covered" else "待确认项"
             errors.append(f"{label}表格不得为空。")
     if awaiting_table is not None:
@@ -1389,7 +1472,7 @@ def _parse_traceability_sheet(
 def _merge_duplicate_entries(
     entries: list[dict[str, Any]], warnings: list[str]
 ) -> list[dict[str, Any]]:
-    """Drop rows repeating the same trace ID; conflicting IDs stay for the validator."""
+    """Merge identical trace rows; preserve same-ID rows with conflicting content."""
     by_id: dict[str, dict[str, Any]] = {}
     result: list[dict[str, Any]] = []
     dropped = 0
@@ -1397,18 +1480,54 @@ def _merge_duplicate_entries(
         trace_id = _text(entry.get("id"))
         if trace_id and trace_id in by_id:
             target = by_id[trace_id]
-            if entry["status"] != "待确认":
-                for case_id in entry.get("case_ids", []):
-                    if case_id not in target.setdefault("case_ids", []):
-                        target["case_ids"].append(case_id)
-            dropped += 1
-            continue
+            if _entry_content_key(entry) == _entry_content_key(target):
+                if _text(entry.get("status")) != "待确认":
+                    for case_id in entry.get("case_ids", []):
+                        if case_id not in target.setdefault("case_ids", []):
+                            target["case_ids"].append(case_id)
+                dropped += 1
+                continue
         if trace_id:
-            by_id[trace_id] = entry
+            by_id.setdefault(trace_id, entry)
         result.append(entry)
     if dropped:
         warnings.append(f"合并了 {dropped} 条重复的追溯条目。")
     return result
+
+
+def _entry_content_key(entry: dict[str, Any]) -> tuple[str, ...]:
+    return tuple(
+        _text(entry.get(field))
+        for field in (
+            "status",
+            "source",
+            "location",
+            "rule",
+            "issue",
+            "assumption",
+            "question",
+        )
+    )
+
+
+def _conflicting_trace_id_errors(
+    entries: list[Any], source_label: str
+) -> list[str]:
+    seen: set[str] = set()
+    errors: list[str] = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        trace_id = _text(entry.get("id"))
+        if not trace_id:
+            continue
+        if trace_id in seen:
+            errors.append(
+                f"{source_label} 存在冲突的重复追溯 ID: '{trace_id}'。"
+            )
+        else:
+            seen.add(trace_id)
+    return errors
 
 
 def parse_excel_to_ir(
@@ -1485,6 +1604,7 @@ def merge_artifacts_to_ir(
     sheet_name: str = "测试用例",
     allow_unassigned_ids: bool = False,
     strict_count: bool = True,
+    require_consistency: bool = False,
 ) -> tuple[dict[str, Any], list[str], list[str]]:
     errors: list[str] = []
     warnings: list[str] = []
@@ -1519,6 +1639,40 @@ def merge_artifacts_to_ir(
         errors.append(f"Excel 解析失败: {excel_path}")
     if errors:
         return {}, errors, warnings
+
+    if md_ir is not None:
+        errors.extend(_conflicting_trace_id_errors(md_ir["traceability"], "Markdown"))
+    if excel_ir is not None:
+        errors.extend(_conflicting_trace_id_errors(excel_ir["traceability"], "Excel"))
+    if errors:
+        return {}, errors, warnings
+
+    if md_ir is not None and excel_ir is not None:
+        if require_consistency:
+            errors.extend(
+                describe_ir_differences(
+                    md_ir,
+                    excel_ir,
+                    "Markdown",
+                    "Excel",
+                    include_tree_fields=False,
+                    include_design_method=False,
+                )
+            )
+        else:
+            for field, label in (
+                ("requirement_name", "需求名称"),
+                ("release_date", "上线日期"),
+            ):
+                markdown_value = md_ir["meta"].get(field)
+                excel_value = excel_ir["meta"].get(field)
+                if markdown_value != excel_value:
+                    errors.append(
+                        f"Markdown 与 Excel 的{label}不一致（Markdown={_short(markdown_value)}，"
+                        f"Excel={_short(excel_value)}），已拒绝合并。"
+                    )
+        if errors:
+            return {}, errors, warnings
 
     if md_ir is not None and excel_ir is not None:
         base = md_ir if primary == "markdown" else excel_ir
@@ -2273,6 +2427,7 @@ def main(argv: list[str] | None = None) -> int:
                 md_path=args.markdown,
                 excel_path=args.excel,
                 sheet_name=args.sheet_name,
+                require_consistency=True,
             )
             if errors:
                 print("\n".join(errors), file=sys.stderr)
