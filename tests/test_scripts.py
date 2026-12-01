@@ -1870,6 +1870,7 @@ class RoundTripAndSyncTests(unittest.TestCase):
             )
             baseline = directory_path / "ir.json"
             markdown = directory_path / "cases.md"
+            markdown_only = directory_path / "markdown-only.md"
             exported = directory_path / "exported.json"
             baseline.write_text(
                 json.dumps(valid_ir(), ensure_ascii=False), encoding="utf-8"
@@ -1896,6 +1897,13 @@ class RoundTripAndSyncTests(unittest.TestCase):
                     str(baseline),
                     "--markdown",
                     str(markdown),
+                ),
+                (
+                    str(ROOT / "scripts" / "render_markdown_cases.py"),
+                    "--baseline",
+                    str(baseline),
+                    "--output",
+                    str(markdown_only),
                 ),
                 (str(ROOT / "scripts" / "validate_markdown_lists.py"), str(markdown)),
                 (
@@ -5607,6 +5615,375 @@ class TitleConsistencyTests(unittest.TestCase):
             self.assertIn(
                 "# 测试用例 - 2026-11-25 - [注册]",
                 markdown.read_text(encoding="utf-8"),
+            )
+
+
+class StageThreeResourceAndOutputTests(unittest.TestCase):
+    def _write_workbook(self, path: Path, *, include_main: bool = True) -> None:
+        workbook = build_workbook_from_ir(valid_ir())
+        if not include_main:
+            workbook.remove(workbook["测试用例"])
+        save_workbook_atomic(workbook, path)
+
+    def test_parse_excel_closes_workbook_on_success_and_early_return(self):
+        import openpyxl
+
+        for sheet_name, expected_error in (
+            ("测试用例", None),
+            ("不存在", "缺少主工作表"),
+        ):
+            with self.subTest(sheet_name=sheet_name), tempfile.TemporaryDirectory() as d:
+                path = Path(d) / "cases.xlsx"
+                self._write_workbook(path)
+                real_load = openpyxl.load_workbook
+                loaded = []
+
+                def load(*args, **kwargs):
+                    workbook = real_load(*args, **kwargs)
+                    close = mock.Mock(wraps=workbook.close)
+                    workbook.close = close
+                    loaded.append((workbook, close))
+                    return workbook
+
+                with mock.patch.object(case_baseline, "_require_openpyxl", return_value=mock.Mock(load_workbook=load)):
+                    _ir, errors, _warnings = parse_excel_to_ir(path, sheet_name=sheet_name)
+                self.assertEqual(len(loaded), 1)
+                loaded[0][1].assert_called_once_with()
+                if expected_error:
+                    self.assertTrue(any(expected_error in error for error in errors), errors)
+                else:
+                    self.assertEqual(errors, [])
+
+    def test_parse_excel_closes_workbook_after_header_error(self):
+        import openpyxl
+
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "cases.xlsx"
+            workbook = build_workbook_from_ir(valid_ir())
+            workbook["测试用例"]["B2"] = "错误表头"
+            save_workbook_atomic(workbook, path)
+            real_load = openpyxl.load_workbook
+            closed = []
+
+            def load(*args, **kwargs):
+                loaded = real_load(*args, **kwargs)
+                close = mock.Mock(wraps=loaded.close)
+                loaded.close = close
+                closed.append(close)
+                return loaded
+
+            with mock.patch.object(case_baseline, "_require_openpyxl", return_value=mock.Mock(load_workbook=load)):
+                _ir, errors, _warnings = parse_excel_to_ir(path)
+            self.assertTrue(any("无法识别的工作表表头" in error for error in errors), errors)
+            closed[0].assert_called_once_with()
+
+    def test_inspect_loads_excel_only_once(self):
+        import openpyxl
+
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "cases.xlsx"
+            self._write_workbook(path)
+            real_load = openpyxl.load_workbook
+            with mock.patch.object(openpyxl, "load_workbook", wraps=real_load) as load:
+                _lines, errors = inspect_artifacts(excel_path=path)
+            self.assertEqual(errors, [])
+            self.assertEqual(load.call_count, 1)
+
+    def test_inspect_merged_does_not_leak_sheet_names_when_excel_parse_fails(self):
+        with tempfile.TemporaryDirectory() as d:
+            directory = Path(d)
+            markdown = directory / "cases.md"
+            markdown.write_text(render_markdown(normalize_baseline(valid_ir())), encoding="utf-8")
+            excel = directory / "bad.xlsx"
+            self._write_workbook(excel)
+            lines, errors = inspect_artifacts(
+                markdown_path=markdown,
+                excel_path=excel,
+                sheet_name="不存在",
+                merged=True,
+            )
+            self.assertTrue(any("Excel: 工作簿缺少主工作表" in error for error in errors), errors)
+            markdown_summary = lines[lines.index("=== Markdown ===") :]
+            self.assertFalse(any(line.startswith("工作表：") for line in markdown_summary), lines)
+
+    def test_validate_excel_closes_workbook_on_success_and_missing_sheet(self):
+        import openpyxl
+
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "cases.xlsx"
+            self._write_workbook(path)
+            real_load = openpyxl.load_workbook
+            for sheet_name, expected_error in (("测试用例", None), ("不存在", "缺少名为")):
+                loaded = []
+
+                def load(*args, **kwargs):
+                    workbook = real_load(*args, **kwargs)
+                    close = mock.Mock(wraps=workbook.close)
+                    workbook.close = close
+                    loaded.append(close)
+                    return workbook
+
+                with self.subTest(sheet_name=sheet_name), mock.patch.object(openpyxl, "load_workbook", side_effect=load):
+                    errors = validate_excel_file(path, sheet_name=sheet_name)
+                expected_loads = 2 if expected_error is None else 1
+                self.assertEqual(len(loaded), expected_loads)
+                for close in loaded:
+                    close.assert_called_once_with()
+                if expected_error:
+                    self.assertTrue(any(expected_error in error for error in errors), errors)
+                else:
+                    self.assertEqual(errors, [])
+
+    def test_render_markdown_validates_before_creating_output(self):
+        with tempfile.TemporaryDirectory() as d:
+            directory = Path(d)
+            baseline = directory / "ir.json"
+            output = directory / "out" / "cases.md"
+            baseline.write_text(json.dumps(valid_ir(), ensure_ascii=False), encoding="utf-8")
+            before = set(directory.rglob("*"))
+            with mock.patch.object(render_markdown_cases, "validate_markdown", return_value=["自校验失败"], create=True) as validator:
+                code = render_markdown_main(["--baseline", str(baseline), "--output", str(output)])
+            self.assertEqual(code, 1)
+            validator.assert_called_once()
+            self.assertFalse(output.exists())
+            self.assertEqual(set(directory.rglob("*")), before)
+
+    def test_render_markdown_validation_failure_preserves_existing_output(self):
+        with tempfile.TemporaryDirectory() as d:
+            directory = Path(d)
+            baseline = directory / "ir.json"
+            output = directory / "cases.md"
+            baseline.write_text(json.dumps(valid_ir(), ensure_ascii=False), encoding="utf-8")
+            output.write_text("previous markdown", encoding="utf-8")
+            before = set(directory.iterdir())
+            with mock.patch.object(render_markdown_cases, "validate_markdown", return_value=["invalid"]):
+                code = render_markdown_main([
+                    "--baseline", str(baseline), "--output", str(output), "--force"
+                ])
+            self.assertEqual(code, 1)
+            self.assertEqual(output.read_text(encoding="utf-8"), "previous markdown")
+            self.assertEqual(set(directory.iterdir()), before)
+
+    def test_create_excel_validates_staged_file_before_commit(self):
+        with tempfile.TemporaryDirectory() as d:
+            directory = Path(d)
+            baseline = directory / "ir.json"
+            output = directory / "out" / "cases.xlsx"
+            baseline.write_text(json.dumps(valid_ir(), ensure_ascii=False), encoding="utf-8")
+            with mock.patch.object(create_excel_cases, "validate_excel_file", return_value=["自校验失败"], create=True), \
+                 mock.patch.object(create_excel_cases, "commit_files_atomic", wraps=commit_files_atomic, create=True) as commit:
+                code = create_excel_cases.main(["--baseline", str(baseline), "--output", str(output)])
+            self.assertEqual(code, 1)
+            commit.assert_not_called()
+            self.assertFalse(output.exists())
+            self.assertEqual(list(output.parent.glob(f".{output.name}.*")), [])
+
+    def _baseline_and_output(self, directory: Path) -> tuple[Path, Path]:
+        baseline = directory / "ir.json"
+        output = directory / "new" / "cases.xlsx"
+        baseline.write_text(json.dumps(valid_ir(), ensure_ascii=False), encoding="utf-8")
+        return baseline, output
+
+    def test_create_excel_failure_paths_leave_no_staged_files(self):
+        failures = (
+            ("mkdir", lambda: mock.patch.object(Path, "mkdir", side_effect=OSError("no write"))),
+            ("save", lambda: mock.patch.object(create_excel_cases, "save_workbook_atomic", side_effect=OSError("save failed"))),
+            ("validate exception", lambda: mock.patch.object(create_excel_cases, "validate_excel_file", side_effect=RuntimeError("validate failed"))),
+            ("unexpected exception", lambda: mock.patch.object(create_excel_cases, "validate_excel_file", side_effect=KeyError("unexpected"))),
+            ("commit error", lambda: mock.patch.object(create_excel_cases, "commit_files_atomic", return_value=["commit failed"])),
+        )
+        for label, patcher_factory in failures:
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as d:
+                baseline, output = self._baseline_and_output(Path(d))
+                with patcher_factory():
+                    code = create_excel_cases.main(["--baseline", str(baseline), "--output", str(output)])
+                self.assertEqual(code, 1)
+                if output.parent.exists():
+                    self.assertEqual(list(output.parent.iterdir()), [])
+
+    def test_create_excel_creates_parent_and_passes_custom_sheet_to_validator(self):
+        with tempfile.TemporaryDirectory() as d:
+            baseline, output = self._baseline_and_output(Path(d))
+            calls = []
+
+            def validate(path, sheet_name="测试用例"):
+                calls.append((Path(path), sheet_name))
+                return validate_excel_file(Path(path), sheet_name=sheet_name)
+
+            with mock.patch.object(create_excel_cases, "validate_excel_file", side_effect=validate):
+                code = create_excel_cases.main([
+                    "--baseline", str(baseline), "--output", str(output),
+                    "--sheet-name", "自定义用例", "--force",
+                ])
+            self.assertEqual(code, 0)
+            self.assertEqual(calls[0][1], "自定义用例")
+            self.assertTrue(output.is_file())
+            workbook = load_workbook(output)
+            try:
+                self.assertEqual(workbook.sheetnames[0], "自定义用例")
+            finally:
+                workbook.close()
+
+    def test_create_excel_validation_failure_preserves_existing_output(self):
+        with tempfile.TemporaryDirectory() as d:
+            baseline, output = self._baseline_and_output(Path(d))
+            output.parent.mkdir(parents=True)
+            output.write_bytes(b"previous")
+            before = output.read_bytes()
+            with mock.patch.object(create_excel_cases, "validate_excel_file", return_value=["invalid"]):
+                code = create_excel_cases.main([
+                    "--baseline", str(baseline), "--output", str(output), "--force"
+                ])
+            self.assertEqual(code, 1)
+            self.assertEqual(output.read_bytes(), before)
+            self.assertEqual(list(output.parent.glob(f".{output.name}.*")), [])
+
+
+class StageThreeCliWriteBackTests(unittest.TestCase):
+    def _write_raw(self, path: Path, raw: dict) -> None:
+        path.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
+
+    def test_assign_ids_preserves_omitted_derived_fields(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "ir.json"
+            raw = valid_ir()
+            raw["cases"][0]["id"] = "TC-NEW"
+            raw["traceability"][0].update(status="待覆盖", case_ids=[])
+            raw["traceability"][0].pop("case_ids")
+            raw["meta"].pop("title")
+            self._write_raw(path, raw)
+            self.assertEqual(case_baseline.main(["assign-ids", "--baseline", str(path)]), 0)
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            self.assertNotIn("title", saved["meta"])
+            self.assertNotIn("case_ids", saved["traceability"][0])
+            saved["meta"]["release_date"] = "2026-12-01"
+            path.write_text(json.dumps(saved, ensure_ascii=False), encoding="utf-8")
+            self.assertEqual(
+                case_baseline.main(["check", "--baseline", str(path), "--draft"]), 0
+            )
+
+    def test_assign_ids_rejects_unsupported_raw_structure_without_write(self):
+        for mutate, expected in (
+            (lambda raw: raw["meta"].update(case_count=1), "case_count"),
+            (lambda raw: raw.update(schema_version=2.0), "schema_version"),
+            (lambda raw: raw.update(schema_version="99.0"), "schema_version"),
+            (lambda raw: raw.update(schema_version=None), "schema_version"),
+            (lambda raw: raw["cases"][0].update(preconditions=[]), "不支持字段"),
+            (lambda raw: raw.update(traceability="bad"), "traceability"),
+            (lambda raw: raw["traceability"][0].update(case_titles=[]), "case_titles"),
+            (lambda raw: raw["traceability"][0].update(case_ids="TC-A"), "case_ids 必须为数组"),
+            (lambda raw: raw["traceability"][0].update(case_ids=7), "case_ids 必须为数组"),
+        ):
+            with self.subTest(expected=expected), tempfile.TemporaryDirectory() as d:
+                path = Path(d) / "ir.json"
+                raw = valid_ir()
+                mutate(raw)
+                self._write_raw(path, raw)
+                before = hashlib.sha256(path.read_bytes()).hexdigest()
+                stderr = io.StringIO()
+                with redirect_stderr(stderr):
+                    code = case_baseline.main(["assign-ids", "--baseline", str(path)])
+                self.assertEqual(code, 1)
+                self.assertIn(expected, stderr.getvalue())
+                self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), before)
+
+    def test_check_id_prefix_requires_draft_assign_ids(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "ir.json"
+            self._write_raw(path, valid_ir())
+            with self.assertRaises(SystemExit) as raised:
+                case_baseline.main(["check", "--baseline", str(path), "--id-prefix", "TC-X"])
+            self.assertEqual(raised.exception.code, 2)
+
+    def test_check_draft_assign_ids_prefix_is_simulated_without_writeback(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "ir.json"
+            raw = valid_ir()
+            raw["cases"][0]["id"] = "TC-NEW"
+            self._write_raw(path, raw)
+            before = hashlib.sha256(path.read_bytes()).hexdigest()
+            stdout = io.StringIO()
+            with redirect_stdout(stdout):
+                code = case_baseline.main([
+                    "check", "--baseline", str(path), "--draft", "--assign-ids",
+                    "--id-prefix", "TC-DEMO",
+                ])
+            self.assertEqual(code, 0)
+            self.assertIn("TC-DEMO-001", stdout.getvalue())
+            self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), before)
+
+    def test_renumber_preserves_raw_fields_and_matches_shared_algorithm(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "ir.json"
+            raw = valid_ir_two_cases()
+            raw["cases"][0].update(id="OLD-9", module="模块甲", group="第二组")
+            raw["cases"][1].update(id="NEW-7", module="模块乙", group="第一组")
+            third = deepcopy(raw["cases"][0])
+            third.update(id="LEGACY", module="模块甲", group="第一组", title="额外旧格式用例")
+            raw["cases"].append(third)
+            raw["meta"].pop("title")
+            raw["traceability"][0]["case_ids"] = [" OLD-9 ", "LEGACY ", " NEW-7 ", "OLD-9"]
+            original_cases = deepcopy(raw["cases"])
+            original_meta = deepcopy(raw["meta"])
+            original_trace = deepcopy(raw["traceability"])
+            expected_cases = [case_baseline.normalize_case(case) for case in raw["cases"]]
+            expected_trace = deepcopy(raw["traceability"])
+            expected_trace[0]["case_ids"] = [value.strip() for value in expected_trace[0]["case_ids"]]
+            expected_mapping = renumber_cases(expected_cases, expected_trace)
+            self._write_raw(path, raw)
+
+            self.assertEqual(case_baseline.main(["renumber", "--baseline", str(path)]), 0)
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            self.assertNotIn("title", saved["meta"])
+            self.assertEqual(saved["meta"], original_meta)
+            self.assertEqual([case["id"] for case in saved["cases"]], [case["id"] for case in expected_cases])
+            self.assertEqual(saved["traceability"][0]["case_ids"], expected_trace[0]["case_ids"])
+            original_by_title = {case["title"]: case for case in original_cases}
+            for saved_case in saved["cases"]:
+                original_case = deepcopy(original_by_title[saved_case["title"]])
+                original_case["id"] = saved_case["id"]
+                self.assertEqual(saved_case, original_case)
+            expected_trace_raw = original_trace[0]
+            expected_trace_raw["case_ids"] = expected_trace[0]["case_ids"]
+            self.assertEqual(saved["traceability"][0], expected_trace_raw)
+            self.assertEqual(set(expected_mapping), {"OLD-9", "NEW-7", "LEGACY"})
+
+    def test_renumber_does_not_inject_omitted_case_ids(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "ir.json"
+            raw = valid_ir()
+            raw["meta"].pop("title")
+            raw["traceability"][0].pop("case_ids")
+            self._write_raw(path, raw)
+            self.assertEqual(case_baseline.main(["renumber", "--baseline", str(path)]), 0)
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            self.assertNotIn("title", saved["meta"])
+            self.assertNotIn("case_ids", saved["traceability"][0])
+
+    def test_renumber_normalizes_case_ids_in_traceability_dict_values(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "ir.json"
+            raw = valid_ir_two_cases()
+            raw["cases"][0]["id"] = "OLD-8"
+            raw["cases"][1]["id"] = "NEW-4"
+            covered = raw["traceability"][0]
+            covered["case_ids"] = [" OLD-8 ", " NEW-4 ", "OLD-8"]
+            pending = {
+                "id": "TRACE-Q01",
+                "status": "待确认",
+                "case_ids": [" OLD-8 "],
+            }
+            raw["traceability"] = {covered["id"]: covered, pending["id"]: pending}
+            self._write_raw(path, raw)
+
+            self.assertEqual(case_baseline.main(["renumber", "--baseline", str(path)]), 0)
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(
+                saved["traceability"]["TRACE-REG-001"]["case_ids"],
+                ["OLD-001", "NEW-001"],
+            )
+            self.assertEqual(
+                saved["traceability"]["TRACE-Q01"]["case_ids"], [" OLD-8 "]
             )
 
 

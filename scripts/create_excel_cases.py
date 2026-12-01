@@ -19,13 +19,16 @@ from case_baseline import (
     validate_baseline,
     validate_sheet_name,
 )
+from validate_excel_cases import validate_excel_file
 from validation_utils import (
+    commit_files_atomic,
     configure_utf8_stdio,
     estimate_row_height as estimate_text_row_height,
     format_excel_multiline,
     is_file_locked_error,
     locked_write_error,
     readonly_write_error,
+    sibling_temp_path,
 )
 
 REQUIREMENTS_FILE = Path(__file__).resolve().parents[1] / "requirements.txt"
@@ -351,6 +354,8 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 1
 
+    temp: Path | None = None
+    committed = False
     try:
         raw = load_baseline_raw(args.baseline)
         ir, errors, warnings = prepare_render_ir(
@@ -362,11 +367,30 @@ def main(argv: list[str] | None = None) -> int:
         for warning in warnings:
             print(f"提示：{warning}", file=sys.stderr)
         output_path.parent.mkdir(parents=True, exist_ok=True)
-        workbook = build_workbook_from_ir(ir, sheet_name=args.sheet_name)
-        save_workbook_atomic(workbook, output_path)
-    except (ValueError, OSError, RuntimeError) as exc:
+        resolved_sheet = (
+            str(args.sheet_name).strip() if args.sheet_name else ""
+        ) or ir["meta"]["sheet_name"]
+        workbook = build_workbook_from_ir(ir, sheet_name=resolved_sheet)
+        temp = sibling_temp_path(output_path)
+        save_workbook_atomic(workbook, temp)
+        excel_errors = validate_excel_file(temp, sheet_name=resolved_sheet)
+        if excel_errors:
+            print("\n".join(excel_errors), file=sys.stderr)
+            return 1
+        commit_errors = commit_files_atomic([(output_path, temp)])
+        if commit_errors:
+            print("\n".join(commit_errors), file=sys.stderr)
+            return 1
+        committed = True
+    except Exception as exc:
         print(str(exc), file=sys.stderr)
         return 1
+    finally:
+        if temp is not None and not committed:
+            try:
+                temp.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     print(f"成功生成测试用例工作簿: {output_path}")
     return 0

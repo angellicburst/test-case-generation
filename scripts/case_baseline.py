@@ -1620,55 +1620,70 @@ def parse_excel_to_ir(
     sheet_name: str = "测试用例",
     merge_duplicates: bool = False,
 ) -> tuple[dict[str, Any], list[str], list[str]]:
+    ir, errors, warnings, _sheetnames = _parse_excel_with_sheets(
+        excel_path, sheet_name=sheet_name, merge_duplicates=merge_duplicates
+    )
+    return ir, errors, warnings
+
+
+def _parse_excel_with_sheets(
+    excel_path: str | Path,
+    sheet_name: str = "测试用例",
+    merge_duplicates: bool = False,
+) -> tuple[dict[str, Any], list[str], list[str], list[str]]:
     path = Path(excel_path)
     openpyxl = _require_openpyxl()
     if openpyxl is None:
         return {}, [
             f'解析 xlsx 需要 openpyxl，请先安装: pip install -r "{REQUIREMENTS_FILE}"'
-        ], []
+        ], [], []
     try:
         workbook = openpyxl.load_workbook(path)
     except Exception as exc:  # corrupted zip, bad XML and permission errors alike
-        return {}, [f"无法读取 Excel 文件: {path}（{exc}）"], []
+        return {}, [f"无法读取 Excel 文件: {path}（{exc}）"], [], []
 
-    errors: list[str] = []
-    warnings: list[str] = []
-    if sheet_name not in workbook.sheetnames:
-        return {}, [f"工作簿缺少主工作表“{sheet_name}”。"], []
-    ws = workbook[sheet_name]
-    headers = _sheet_headers(ws, 2, len(V2_HEADERS))
+    try:
+        sheetnames = list(workbook.sheetnames)
+        errors: list[str] = []
+        warnings: list[str] = []
+        if sheet_name not in sheetnames:
+            return {}, [f"工作簿缺少主工作表“{sheet_name}”。"], [], sheetnames
+        ws = workbook[sheet_name]
+        headers = _sheet_headers(ws, 2, len(V2_HEADERS))
 
-    meta = {
-        "title": _cell_text(ws["A1"].value),
-        "sheet_name": ws.title,
-        **_parse_info_sheet(workbook, errors),
-    }
-    meta.setdefault("title", "")
+        meta = {
+            "title": _cell_text(ws["A1"].value),
+            "sheet_name": ws.title,
+            **_parse_info_sheet(workbook, errors),
+        }
+        meta.setdefault("title", "")
 
-    if headers == V2_HEADERS:
-        cases = _parse_v2_case_sheet(ws, errors, warnings)
-    else:
-        return {}, [
-            f"无法识别的工作表表头：{' | '.join(headers)}。"
-        ], []
+        if headers == V2_HEADERS:
+            cases = _parse_v2_case_sheet(ws, errors, warnings)
+        else:
+            return {}, [
+                f"无法识别的工作表表头：{' | '.join(headers)}。"
+            ], [], sheetnames
 
-    entries: list[dict[str, Any]] = []
-    if "需求追溯" in workbook.sheetnames:
-        entries.extend(_parse_traceability_sheet(workbook["需求追溯"], "已覆盖", errors))
-    else:
-        errors.append("工作簿缺少“需求追溯”工作表。")
-    if "待确认项" in workbook.sheetnames:
-        entries.extend(_parse_traceability_sheet(workbook["待确认项"], "待确认", errors))
-    if merge_duplicates:
-        entries = _merge_duplicate_entries(entries, warnings)
+        entries: list[dict[str, Any]] = []
+        if "需求追溯" in sheetnames:
+            entries.extend(_parse_traceability_sheet(workbook["需求追溯"], "已覆盖", errors))
+        else:
+            errors.append("工作簿缺少“需求追溯”工作表。")
+        if "待确认项" in sheetnames:
+            entries.extend(_parse_traceability_sheet(workbook["待确认项"], "待确认", errors))
+        if merge_duplicates:
+            entries = _merge_duplicate_entries(entries, warnings)
 
-    ir = {
-        "schema_version": SCHEMA_VERSION,
-        "meta": normalize_meta(meta),
-        "traceability": entries,
-        "cases": cases,
-    }
-    return ir, errors, warnings
+        ir = {
+            "schema_version": SCHEMA_VERSION,
+            "meta": normalize_meta(meta),
+            "traceability": entries,
+            "cases": cases,
+        }
+        return ir, errors, warnings, sheetnames
+    finally:
+        workbook.close()
 
 
 # ---------------------------------------------------------------------------
@@ -2352,17 +2367,13 @@ def inspect_artifacts(
                 lines.append("")
 
     if excel_path is not None:
-        ir, excel_errors, _ = parse_excel_to_ir(excel_path, sheet_name=sheet_name)
+        ir, excel_errors, _warnings, parsed_sheetnames = _parse_excel_with_sheets(
+            excel_path, sheet_name=sheet_name
+        )
         if excel_errors:
             errors.extend(f"Excel: {message}" for message in excel_errors)
         else:
-            import openpyxl
-
-            workbook = openpyxl.load_workbook(excel_path, read_only=True)
-            try:
-                sheetnames = list(workbook.sheetnames)
-            finally:
-                workbook.close()
+            sheetnames = parsed_sheetnames
             artifacts.append(("Excel", ir))
             if not merged:
                 sheet_lines = _inspect_summary(
@@ -2452,6 +2463,61 @@ def _cli_id_errors(ir: dict[str, Any], require_all: bool) -> list[str]:
     return errors
 
 
+def _cli_raw_guard(raw: Any, require_all: bool) -> list[str]:
+    """Reject malformed or unsupported raw IR before ID-only write-back."""
+    if not isinstance(raw, dict):
+        return ["IR 根节点必须是对象。"]
+    errors: list[str] = []
+    meta = raw.get("meta")
+    if meta is not None and not isinstance(meta, dict):
+        errors.append("meta 必须是对象。")
+    elif isinstance(meta, dict) and "case_count" in meta:
+        errors.append("meta 不得包含派生字段 case_count。")
+    if "schema_version" in raw and raw["schema_version"] != SCHEMA_VERSION:
+        errors.append(f"schema_version 仅支持字符串 \"{SCHEMA_VERSION}\"。")
+
+    raw_cases = raw.get("cases")
+    if not isinstance(raw_cases, (list, tuple)) or not raw_cases:
+        errors.append("cases 必须是非空数组。")
+        raw_cases = []
+    unsupported_case_fields = {"requirement_id", "notes", "preconditions", "post_cleanup"}
+    for index, case in enumerate(raw_cases, start=1):
+        if not isinstance(case, dict):
+            errors.append(f"第 {index} 条用例必须是对象。")
+            continue
+        unsupported = sorted(unsupported_case_fields.intersection(case))
+        if unsupported:
+            errors.append(
+                f"第 {index} 条用例包含不支持字段：{'、'.join(unsupported)}。"
+            )
+
+    entries = raw.get("traceability")
+    if "traceability" in raw and entries is not None:
+        if isinstance(entries, dict):
+            raw_entries = list(entries.values())
+        elif isinstance(entries, (list, tuple)):
+            raw_entries = list(entries)
+        else:
+            errors.append("traceability 必须是数组或对象。")
+            raw_entries = []
+        for index, entry in enumerate(raw_entries, start=1):
+            if not isinstance(entry, dict):
+                errors.append(f"追溯条目第 {index} 项必须是对象。")
+                continue
+            if "case_titles" in entry:
+                errors.append(
+                    f"追溯条目第 {index} 项包含不支持字段 case_titles，请改用 case_ids 或用例正文的引用行。"
+                )
+            if "case_ids" in entry and entry["case_ids"] is not None and not isinstance(
+                entry["case_ids"], (list, tuple)
+            ):
+                errors.append(f"追溯条目第 {index} 项的 case_ids 必须为数组。")
+
+    if not errors:
+        errors.extend(_cli_id_errors(normalize_baseline(raw), require_all=require_all))
+    return errors
+
+
 def main(argv: list[str] | None = None) -> int:
     configure_utf8_stdio()
     parser = argparse.ArgumentParser(description="校验、导出与维护合并 IR。")
@@ -2470,6 +2536,7 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="与 --draft 连用，按起草态结算并仅打印模拟补号结果",
     )
+    check.add_argument("--id-prefix", help="与 --draft --assign-ids 连用的用例 ID 前缀")
 
     export = subparsers.add_parser("export", help="从现有交付物导出 IR")
     export.add_argument("--markdown")
@@ -2510,6 +2577,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.command == "check" and args.assign_ids and not args.draft:
         parser.error("--assign-ids 仅可与 --draft 一起使用。")
+    if args.command == "check" and args.id_prefix and not args.assign_ids:
+        parser.error("--id-prefix 仅可与 --draft --assign-ids 一起使用。")
 
     try:
         if args.command == "inspect":
@@ -2547,6 +2616,7 @@ def main(argv: list[str] | None = None) -> int:
                 ir, errors, warnings = prepare_render_ir(
                     raw,
                     assign_ids=args.assign_ids,
+                    id_prefix=args.id_prefix,
                     require_design_method=args.require_excel_fields,
                 )
                 if errors:
@@ -2609,13 +2679,18 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.command == "assign-ids":
-            ir = load_baseline(args.baseline)
-            errors = _cli_id_errors(ir, require_all=False)
+            raw = load_baseline_raw(args.baseline)
+            errors = _cli_raw_guard(raw, require_all=False)
             if errors:
                 print("\n".join(errors), file=sys.stderr)
                 return 1
+            ir = normalize_baseline(raw)
+            old_ids = [case["id"] for case in ir["cases"]]
             assigned = assign_missing_ids(ir["cases"], args.id_prefix)
-            _write_ir(Path(args.baseline).expanduser().resolve(), ir, force=True)
+            for index, (old_id, case) in enumerate(zip(old_ids, ir["cases"])):
+                if old_id != case["id"]:
+                    raw["cases"][index]["id"] = case["id"]
+            _write_ir(Path(args.baseline).expanduser().resolve(), raw, force=True)
             if assigned:
                 print(f"已补号 {len(assigned)} 条：{', '.join(assigned)}")
             else:
@@ -2623,13 +2698,43 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.command == "renumber":
-            ir = load_baseline(args.baseline)
-            errors = _cli_id_errors(ir, require_all=True)
+            raw = load_baseline_raw(args.baseline)
+            errors = _cli_raw_guard(raw, require_all=True)
             if errors:
                 print("\n".join(errors), file=sys.stderr)
                 return 1
-            mapping = renumber_cases(ir["cases"], ir["traceability"], args.id_prefix)
-            _write_ir(Path(args.baseline).expanduser().resolve(), ir, force=True)
+            pairs = [(case, normalize_case(case)) for case in raw["cases"]]
+            ordered_norms = canonical_tree_order([normalized for _raw, normalized in pairs])
+            raw_by_norm = {id(normalized): case for case, normalized in pairs}
+            raw["cases"] = [raw_by_norm[id(normalized)] for normalized in ordered_norms]
+            mapping = renumber_cases(ordered_norms, [], args.id_prefix)
+            for raw_case, normalized in zip(raw["cases"], ordered_norms):
+                raw_case["id"] = normalized["id"]
+
+            entries = raw.get("traceability")
+            if isinstance(entries, dict):
+                raw_entries = entries.values()
+            elif isinstance(entries, (list, tuple)):
+                raw_entries = entries
+            else:
+                raw_entries = []
+            order = {case["id"]: index for index, case in enumerate(ordered_norms)}
+            for entry in raw_entries:
+                if (
+                    not isinstance(entry, dict)
+                    or _text(entry.get("status")) == "待确认"
+                    or "case_ids" not in entry
+                    or entry["case_ids"] is None
+                ):
+                    continue
+                values = entry["case_ids"]
+                if not isinstance(values, (list, tuple)):
+                    continue
+                mapped = [mapping.get(cid, cid) for cid in (_text(item) for item in values) if cid]
+                entry["case_ids"] = sorted(
+                    dict.fromkeys(mapped), key=lambda cid: order.get(cid, len(order))
+                )
+            _write_ir(Path(args.baseline).expanduser().resolve(), raw, force=True)
             changes = {old: new for old, new in mapping.items() if old != new}
             print(f"已重排 {len(mapping)} 条用例 ID，变更 {len(changes)} 条。")
             for old, new in changes.items():
