@@ -31,6 +31,7 @@ from validation_utils import (
 )
 
 SCHEMA_VERSION = "2.0"
+REQUIREMENTS_FILE = Path(__file__).resolve().parents[1] / "requirements.txt"
 RESERVED_SHEET_NAMES = ("生成说明", "需求追溯", "待确认项")
 PLACEHOLDER_IDS = {"", "TC-NEW", "NEW"}
 ID_PATTERN = re.compile(r"^(.+?)-(\d+)$")
@@ -42,7 +43,7 @@ CASE_LINE_PATTERN = re.compile(r"^(\s*)- \[ \] (正向|反向)-(.+)-(P[0-4])\s*$
 CASE_ID_IN_TITLE_PATTERN = re.compile(r"TC-[A-Z0-9]+-\d+")
 REF_LINE_PATTERN = re.compile(r"^\s*> (?:\[([^\[\]]+)\])?\s*追溯[:：]\s*(.+?)\s*$")
 FIELD_PATTERN = re.compile(r"^- (前置操作|测试数据|测试步骤|预期结果|后置操作)$")
-ITEM_PATTERN = re.compile(r"^(?:[-*]|\d+\.)\s+(.*)$")
+ITEM_PATTERN = re.compile(r"^(?:[-*+]|\d+\.)\s+(.*)$")
 NODE_PATTERN = re.compile(r"^- \[ \] (.+)$")
 TOKEN_PATTERN = re.compile(r"^:?-{3,}:?$")
 
@@ -346,6 +347,12 @@ def validate_baseline(
             elif title in seen_titles:
                 errors.append(f"用例标题重复: '{title}'。")
             seen_titles.add(title)
+            title_hit = CASE_ID_IN_TITLE_PATTERN.search(title)
+            if title_hit:
+                errors.append(
+                    f"{label}（{case_id}）的 title 不得包含用例 ID "
+                    f"'{title_hit.group(0)}'。"
+                )
 
         for field in REQUIRED_FIELDS:
             if not case[FIELD_KEY_MAP[field]]:
@@ -467,7 +474,8 @@ def describe_ir_differences(
     include_tree_fields: bool = True,
     include_design_method: bool = True,
 ) -> list[str]:
-    """Compare two IRs and describe every case and traceability difference.
+    """Compare requirement name/release date metadata, cases (including module),
+    and traceability entries.
 
     ``include_design_method=False`` is used when one side is Markdown, which
     carries no design method, so the absence is not a real difference.
@@ -475,6 +483,18 @@ def describe_ir_differences(
     base_ir = normalize_baseline(base)
     other_ir = normalize_baseline(other)
     errors: list[str] = []
+
+    for field, label in (
+        ("requirement_name", "需求名称"),
+        ("release_date", "上线日期"),
+    ):
+        base_value = base_ir["meta"][field]
+        other_value = other_ir["meta"][field]
+        if base_value != other_value:
+            errors.append(
+                f"{label}不一致：{base_label}={_short(base_value)}，"
+                f"{other_label}={_short(other_value)}。"
+            )
 
     base_ids = [case["id"] for case in base_ir["cases"]]
     other_ids = [case["id"] for case in other_ir["cases"]]
@@ -1025,6 +1045,13 @@ def parse_markdown_text(
                 errors.append(f"第 {line_no} 行：用例缩进必须为 4 或 6 个空格。")
             if not module or not type_name:
                 errors.append(f"第 {line_no} 行：用例之前缺少功能模块或一级测试类型节点。")
+            if case_indent == 4:
+                group = ""
+            elif case_indent == 6 and not group:
+                errors.append(
+                    f"第 {line_no} 行：用例缩进为 6 个空格但之前缺少分组节点"
+                    "（无分组时应缩进 4 个空格）。"
+                )
             case_group = group if case_indent == 6 else ""
             title_hit = CASE_ID_IN_TITLE_PATTERN.search(case_title)
             if title_hit:
@@ -1392,7 +1419,9 @@ def parse_excel_to_ir(
     path = Path(excel_path)
     openpyxl = _require_openpyxl()
     if openpyxl is None:
-        return {}, ["解析 xlsx 需要 openpyxl，请先安装: pip install openpyxl"], []
+        return {}, [
+            f'解析 xlsx 需要 openpyxl，请先安装: pip install -r "{REQUIREMENTS_FILE}"'
+        ], []
     try:
         workbook = openpyxl.load_workbook(path)
     except Exception as exc:  # corrupted zip, bad XML and permission errors alike

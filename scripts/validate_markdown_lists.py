@@ -20,7 +20,9 @@ from validation_utils import FileLockedError, configure_utf8_stdio, write_text_a
 FIELD_HEADER_PATTERN = re.compile(
     r"^( *)- (前置操作|测试数据|测试步骤|预期结果|后置操作)$"
 )
-ITEM_PATTERN = re.compile(r"^( *)(?:(-)|(\d+)\.) +(.*)$")
+ITEM_PATTERN = re.compile(
+    r"^(?P<indent> *)(?:(?P<dash>-)|(?P<alt>[*+])|(?P<num>\d+)\.)[ \t]+(?P<content>.*)$"
+)
 HEADING_PATTERN = re.compile(r"^##\s")
 
 
@@ -38,7 +40,7 @@ def _list_format_errors(lines: list[str]) -> list[str]:
         header_index = index
         field_indent = len(header.group(1))
         field = header.group(2)
-        items: list[tuple[int, int | None]] = []
+        items: list[tuple[int, str, int | None]] = []
         cursor = index + 1
         while cursor < len(lines):
             line = lines[cursor]
@@ -50,22 +52,30 @@ def _list_format_errors(lines: list[str]) -> list[str]:
                 break
             item = ITEM_PATTERN.match(line)
             if indent == field_indent + 2 and item:
-                items.append((cursor, None if item.group(2) else int(item.group(3))))
+                kind = (
+                    "dash"
+                    if item.group("dash")
+                    else "alt"
+                    if item.group("alt")
+                    else "num"
+                )
+                number = int(item.group("num")) if item.group("num") else None
+                items.append((cursor, kind, number))
             cursor += 1
         index = cursor
 
         if len(items) <= 1:
-            if items and items[0][1] is not None:
+            if items and items[0][1] != "dash":
                 errors.append(
                     f"第 {items[0][0] + 1} 行：“{field}”仅有一项时必须使用无序列表 `- `。"
                 )
             continue
-        if any(number is None for _, number in items):
+        if any(kind != "num" for _, kind, _ in items):
             errors.append(
                 f"第 {header_index + 1} 行：“{field}”有 {len(items)} 项，必须全部使用有序列表 `1.`。"
             )
             continue
-        numbers = [number for _, number in items]
+        numbers = [number for _, _, number in items]
         if numbers != list(range(1, len(items) + 1)):
             errors.append(
                 f"第 {header_index + 1} 行：“{field}”的有序列表必须从 1 开始连续编号，"
@@ -125,8 +135,9 @@ def fix(text: str) -> str:
             for number, item_index in enumerate(item_indexes, start=1):
                 newline = "\r\n" if lines[item_index].endswith("\r\n") else "\n"
                 item = lines[item_index].rstrip("\r\n")
-                indent = re.match(r"^ *", item).group(0)
-                content = ITEM_PATTERN.match(item).group(4)
+                match = ITEM_PATTERN.match(item)
+                indent = match.group("indent")
+                content = match.group("content")
                 lines[item_index] = f"{indent}{number}. {content}{newline}"
         index = cursor
 

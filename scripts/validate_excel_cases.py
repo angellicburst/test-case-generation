@@ -224,6 +224,8 @@ def validate_excel_file(file_path: Path, sheet_name: str = "测试用例") -> li
 
     if "需求追溯" in workbook.sheetnames:
         traceability_sheet = workbook["需求追溯"]
+        if _cell_text(traceability_sheet["A1"].value) != "需求追溯表":
+            errors.append("“需求追溯”工作表 A1 标题必须为“需求追溯表”。")
         _sheet_layout_errors(
             traceability_sheet, 5, "A1:E1", errors, "“需求追溯”工作表"
         )
@@ -231,6 +233,8 @@ def validate_excel_file(file_path: Path, sheet_name: str = "测试用例") -> li
             errors.append("“需求追溯”工作表至少需要 1 行有效数据。")
     if has_pending_sheet:
         pending_sheet = workbook["待确认项"]
+        if _cell_text(pending_sheet["A1"].value) != "待确认项清单":
+            errors.append("“待确认项”工作表 A1 标题必须为“待确认项清单”。")
         _sheet_layout_errors(pending_sheet, 6, "A1:F1", errors, "“待确认项”工作表")
         if _last_data_row(pending_sheet, 6) < 3:
             errors.append("“待确认项”工作表至少需要 1 行有效数据，禁止空壳工作表。")

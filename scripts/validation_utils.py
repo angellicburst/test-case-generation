@@ -38,7 +38,7 @@ ALLOWED_DESIGN_METHODS = (
 ALLOWED_PRIORITIES = ("P0", "P1", "P2", "P3", "P4")
 ALLOWED_POLARITIES = ("正向", "反向")
 
-LIST_ITEM_PREFIX_PATTERN = re.compile(r"^\s*(?:\d+\.|[-*])\s+")
+LIST_ITEM_PREFIX_PATTERN = re.compile(r"^\s*(?:\d+\.|[-*+])\s+")
 DEFAULT_COLUMN_WIDTH = 40
 MIN_ROW_HEIGHT = 24
 MAX_ROW_HEIGHT = 409
