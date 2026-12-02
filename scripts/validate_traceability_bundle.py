@@ -11,9 +11,9 @@ from typing import Any
 from case_baseline import (
     describe_ir_differences,
     load_baseline_raw,
-    normalize_baseline,
     parse_excel_to_ir,
     parse_markdown_to_ir,
+    prepare_baseline_for_comparison,
     validate_baseline,
 )
 from validate_excel_cases import validate_excel_file
@@ -53,10 +53,11 @@ def validate_bundle(
             raw_baseline = load_baseline_raw(baseline_path)
         except ValueError as exc:
             return [str(exc)]
-        errors.extend(validate_baseline(raw_baseline))
-        if errors:
-            return errors
-        baseline = normalize_baseline(raw_baseline)
+        baseline, baseline_errors = prepare_baseline_for_comparison(
+            raw_baseline, require_design_method=False
+        )
+        if baseline_errors:
+            return baseline_errors
 
     if not coverage_only:
         if markdown_path is not None:
@@ -73,13 +74,29 @@ def validate_bundle(
         markdown_ir, markdown_errors, _ = parse_markdown_to_ir(markdown_path)
         if coverage_only:
             errors.extend(markdown_errors)
+            if markdown_ir and not markdown_errors:
+                errors.extend(
+                    validate_baseline(
+                        markdown_ir,
+                        require_design_method=False,
+                        require_tree_fields=True,
+                    )
+                )
     if excel_path is not None:
         excel_ir, excel_errors, _ = parse_excel_to_ir(excel_path, sheet_name=sheet_name)
         if coverage_only:
             errors.extend(excel_errors)
+            if excel_ir and not excel_errors:
+                errors.extend(
+                    validate_baseline(
+                        excel_ir,
+                        require_design_method=True,
+                        require_tree_fields=False,
+                    )
+                )
 
     if baseline is not None:
-        if markdown_ir:
+        if markdown_ir and not (coverage_only and markdown_errors):
             errors.extend(
                 describe_ir_differences(
                     baseline,
@@ -89,7 +106,7 @@ def validate_bundle(
                     include_design_method=False,
                 )
             )
-        if excel_ir:
+        if excel_ir and not (coverage_only and excel_errors):
             errors.extend(
                 describe_ir_differences(
                     baseline,
@@ -100,7 +117,11 @@ def validate_bundle(
                 )
             )
 
-    if markdown_ir and excel_ir:
+    if (
+        markdown_ir
+        and excel_ir
+        and not (coverage_only and (markdown_errors or excel_errors))
+    ):
         errors.extend(
             describe_ir_differences(
                 markdown_ir,

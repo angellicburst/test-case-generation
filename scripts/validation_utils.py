@@ -421,15 +421,26 @@ def escape_md_table_cell(text: Any) -> str:
     """Escape a Markdown table cell so literal pipes do not split the row."""
     if text is None:
         return ""
-    return str(text).replace("|", "\\|")
+    return str(text).replace("\\", "\\\\").replace("|", "\\|")
+
+
+def _has_unescaped_trailing_pipe(text: str) -> bool:
+    if not text.endswith("|"):
+        return False
+    slashes = 0
+    index = len(text) - 2
+    while index >= 0 and text[index] == "\\":
+        slashes += 1
+        index -= 1
+    return slashes % 2 == 0
 
 
 def split_md_table_row(line: str) -> list[str]:
-    """Split a Markdown table row, honouring ``\\|`` escapes and stripping ``|`` edges."""
+    """Split a Markdown table row, decoding escaped slashes and pipes."""
     text = str(line).strip()
     if text.startswith("|"):
         text = text[1:]
-    if text.endswith("|") and not text.endswith("\\|"):
+    if _has_unescaped_trailing_pipe(text):
         text = text[:-1]
 
     cells: list[str] = []
@@ -437,9 +448,23 @@ def split_md_table_row(line: str) -> list[str]:
     index = 0
     while index < len(text):
         char = text[index]
-        if char == "\\" and index + 1 < len(text) and text[index + 1] == "|":
-            buffer.append("|")
-            index += 2
+        if char == "\\":
+            end = index
+            while end < len(text) and text[end] == "\\":
+                end += 1
+            count = end - index
+            buffer.extend("\\" for _ in range(count // 2))
+            if end < len(text) and text[end] == "|":
+                if count % 2:
+                    buffer.append("|")
+                else:
+                    cells.append("".join(buffer).strip())
+                    buffer = []
+                index = end + 1
+                continue
+            if count % 2:
+                buffer.append("\\")
+            index = end
             continue
         if char == "|":
             cells.append("".join(buffer).strip())

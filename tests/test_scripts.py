@@ -55,6 +55,7 @@ from validate_excel_cases import validate_excel_file  # noqa: E402
 from validate_markdown_lists import fix, validate  # noqa: E402
 from validate_markdown_lists import main as validate_markdown_main  # noqa: E402
 import validation_utils  # noqa: E402
+from validate_traceability_bundle import main as validate_bundle_main  # noqa: E402
 from validate_traceability_bundle import validate_bundle  # noqa: E402
 from validation_utils import (  # noqa: E402
     FileLockedError,
@@ -466,6 +467,392 @@ class MarkdownV2Tests(unittest.TestCase):
         self.assertTrue(any("title 不一致" in error for error in errors), errors)
         self.assertFalse(any("design_method" in error for error in errors), errors)
 
+    def test_field_item_indentation_rejects_misaligned_list_items(self):
+        base = render_markdown(normalize_baseline(valid_ir()))
+        field_indent = "      - 测试步骤"
+        for malformed, expected in (
+            ("       - 缩进不足。", "内容缩进不足"),
+            ("         - 列表项缩进错误。", "列表项缩进错误"),
+        ):
+            with self.subTest(malformed=malformed):
+                text = base.replace(field_indent, field_indent + "\n" + malformed, 1)
+                _ir, errors, _warnings = case_baseline.parse_markdown_text(text)
+                self.assertTrue(any(expected in error for error in errors), errors)
+
+        nested = base.replace(
+            "        - 提交合法手机号。",
+            "        - 提交合法手机号。\n          - 嵌套续行子项。\n          续行补充说明。",
+            1,
+        )
+        parsed, errors, warnings = case_baseline.parse_markdown_text(nested)
+        self.assertFalse(any("缩进错误" in error or "缩进不足" in error for error in errors), errors)
+        self.assertEqual(parsed["cases"][0]["steps"][0], "提交合法手机号。；嵌套续行子项。；续行补充说明。")
+        self.assertTrue(any("缩进续行已合并" in warning for warning in warnings), warnings)
+
+        missing_field_title = V2_MARKDOWN.replace(
+            "      > [TC-ZC-001] 追溯: TRACE-REG-001",
+            "      > [TC-ZC-001] 追溯: TRACE-REG-001\n       - 无字段标题的内容。",
+            1,
+        )
+        _ir, errors, _warnings = case_baseline.parse_markdown_text(missing_field_title)
+        self.assertTrue(
+            any("列表项之前缺少字段标题" in error for error in errors), errors
+        )
+        self.assertFalse(any('字段“None”' in error for error in errors), errors)
+
+    def test_title_and_count_positions_are_enforced_with_one_based_lines(self):
+        title = "# 测试用例 - 2026-11-24 - [注册]"
+        title_after_case = V2_MARKDOWN.replace(title + "\n\n", "", 1)
+        tree, trace = title_after_case.split("## 需求追溯", 1)
+        title_after_case = tree.rstrip() + "\n\n" + title + "\n\n## 需求追溯" + trace
+        _ir, errors, _ = case_baseline.parse_markdown_text(title_after_case)
+        title_line = title_after_case.splitlines().index(title) + 1
+        self.assertTrue(
+            any(f"第 {title_line} 行：一级标题必须位于文档首行" in error for error in errors),
+            errors,
+        )
+
+        blank_heading = V2_MARKDOWN.replace(
+            "# 测试用例 - 2026-11-24 - [注册]", "#   ", 1
+        )
+        _ir, errors, _ = case_baseline.parse_markdown_text(blank_heading)
+        self.assertTrue(any("一级标题必须为" in error for error in errors), errors)
+        self.assertFalse(any("一级标题必须位于文档首行" in error for error in errors), errors)
+
+        count_before_title = V2_MARKDOWN.replace(
+            "# 测试用例 - 2026-11-24 - [注册]\n\n> 用例数量: 用例 1 条",
+            "> 用例数量: 用例 1 条\n\n# 测试用例 - 2026-11-24 - [注册]",
+            1,
+        )
+        _ir, errors, _ = case_baseline.parse_markdown_text(count_before_title, strict_count=False)
+        self.assertTrue(any("第 1 行：用例数量声明必须位于" in error for error in errors), errors)
+
+        count_after_module = V2_MARKDOWN.replace(
+            "> 用例数量: 用例 1 条\n\n- [ ] 注册模块",
+            "- [ ] 注册模块\n\n> 用例数量: 用例 1 条",
+            1,
+        )
+        _ir, errors, _ = case_baseline.parse_markdown_text(count_after_module, strict_count=False)
+        self.assertTrue(any("用例数量声明必须位于" in error for error in errors), errors)
+
+    def test_repeated_empty_tree_nodes_are_reported_by_instance_line(self):
+        for needle, duplicate, expected in (
+            ("- [ ] 注册模块", "- [ ] 注册模块\n\n", "功能模块“注册模块”下没有任何用例"),
+            ("  - [ ] 功能测试", "  - [ ] 功能测试\n\n", "测试类型“功能测试”下没有任何用例"),
+        ):
+            with self.subTest(expected=expected):
+                text = V2_MARKDOWN.replace(needle, duplicate + needle, 1)
+                _ir, errors, _ = case_baseline.parse_markdown_text(text)
+                self.assertTrue(any(expected in error for error in errors), errors)
+                target_lines = [int(re.search(r"第 (\d+) 行", error).group(1)) for error in errors if expected in error]
+                self.assertEqual(len(target_lines), 1)
+                self.assertGreater(target_lines[0], 1)
+        ir = valid_ir()
+        ir["cases"][0]["group"] = "示例分组"
+        grouped = render_markdown(normalize_baseline(ir))
+        grouped = grouped.replace(
+            "    - [ ] 示例分组", "    - [ ] 示例分组\n\n    - [ ] 示例分组", 1
+        )
+        _ir, errors, _ = case_baseline.parse_markdown_text(grouped)
+        self.assertTrue(
+            any("分组“示例分组”下没有任何用例" in error for error in errors), errors
+        )
+        populated_then_empty = render_markdown(normalize_baseline(ir)).replace(
+            "## 需求追溯", "    - [ ] 示例分组\n\n## 需求追溯", 1
+        )
+        _ir, errors, _ = case_baseline.parse_markdown_text(populated_then_empty)
+        self.assertTrue(
+            any("分组“示例分组”下没有任何用例" in error for error in errors), errors
+        )
+
+    def test_baseline_comparison_settles_draft_but_rejects_explicit_bad_links(self):
+        for as_dict in (False, True):
+            with self.subTest(traceability_dict=as_dict):
+                ir = valid_ir()
+                ir["traceability"].append(
+                    {
+                        "id": "TRACE-REG-002",
+                        "source": "注册需求.md",
+                        "location": "1.2 密码",
+                        "rule": "密码不能为空",
+                        "status": "待覆盖",
+                    }
+                )
+                ir["cases"][0]["traceability_refs"].append("TRACE-REG-002")
+                if as_dict:
+                    ir["traceability"] = {
+                        entry["id"]: entry for entry in ir["traceability"]
+                    }
+
+                _prepared, errors = case_baseline.prepare_baseline_for_comparison(ir)
+                self.assertEqual(errors, [])
+
+                ir = deepcopy(ir)
+                covered = (
+                    ir["traceability"]["TRACE-REG-001"]
+                    if as_dict
+                    else ir["traceability"][0]
+                )
+                covered["case_ids"] = ["TC-WRONG-999"]
+                _prepared, errors = case_baseline.prepare_baseline_for_comparison(ir)
+                self.assertTrue(
+                    any("关联用例与正文引用不一致" in error for error in errors),
+                    errors,
+                )
+
+    def test_baseline_comparison_normalizes_final_case_order(self):
+        ir = interleaved_ir()
+        ordered_cases = canonical_tree_order(ir["cases"])
+        ir["traceability"][0]["status"] = "已覆盖"
+        ir["traceability"][0]["case_ids"] = [case["id"] for case in ordered_cases]
+        prepared, errors = case_baseline.prepare_baseline_for_comparison(ir)
+        self.assertEqual(errors, [])
+        self.assertEqual(
+            [case["id"] for case in prepared["cases"]],
+            [case["id"] for case in ordered_cases],
+        )
+
+    def test_baseline_cli_comparison_accepts_rendered_final_and_draft_ir(self):
+        for shape in ("final", "draft-list", "draft-dict"):
+            with self.subTest(shape=shape), tempfile.TemporaryDirectory() as directory:
+                directory_path = Path(directory)
+                ir = interleaved_ir()
+                if shape != "final":
+                    ir["traceability"][0].pop("case_ids")
+                if shape == "draft-dict":
+                    ir["traceability"] = {
+                        entry["id"]: entry for entry in ir["traceability"]
+                    }
+                if shape == "final":
+                    ir["traceability"][0].update(
+                        {
+                            "status": "已覆盖",
+                            "case_ids": [case["id"] for case in canonical_tree_order(ir["cases"])],
+                        }
+                    )
+                baseline = directory_path / "baseline.json"
+                markdown = directory_path / "cases.md"
+                excel = directory_path / "cases.xlsx"
+                baseline.write_text(json.dumps(ir, ensure_ascii=False), encoding="utf-8")
+                self.assertEqual(
+                    render_cases_main(
+                        ["--baseline", str(baseline), "--markdown", str(markdown), "--excel", str(excel)]
+                    ),
+                    0,
+                )
+
+                with redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()):
+                    markdown_code = validate_markdown_main(
+                        [str(markdown), "--baseline", str(baseline)]
+                    )
+                    bundle_code = validate_bundle_main(
+                        ["--markdown", str(markdown), "--baseline", str(baseline)]
+                    )
+                self.assertEqual(markdown_code, 0)
+                self.assertEqual(bundle_code, 0)
+
+    def test_baseline_cli_comparison_rejects_tampering_case_count_and_null(self):
+        for as_dict in (False, True):
+            with self.subTest(traceability_dict=as_dict), tempfile.TemporaryDirectory() as directory:
+                directory_path = Path(directory)
+                markdown = directory_path / "cases.md"
+                markdown.write_text(V2_MARKDOWN, encoding="utf-8")
+                ir = valid_ir()
+                ir["traceability"].append(
+                    {
+                        "id": "TRACE-REG-002",
+                        "source": "注册需求.md",
+                        "location": "1.2 密码",
+                        "rule": "密码不能为空",
+                        "status": "待覆盖",
+                    }
+                )
+                ir["cases"][0]["traceability_refs"].append("TRACE-REG-002")
+                if as_dict:
+                    ir["traceability"] = {entry["id"]: entry for entry in ir["traceability"]}
+                covered = (
+                    ir["traceability"]["TRACE-REG-001"]
+                    if as_dict
+                    else ir["traceability"][0]
+                )
+                covered["case_ids"] = ["TC-WRONG-999"]
+                baseline = directory_path / "baseline.json"
+                baseline.write_text(json.dumps(ir, ensure_ascii=False), encoding="utf-8")
+                with redirect_stderr(io.StringIO()) as markdown_stderr:
+                    markdown_code = validate_markdown_main(
+                        [str(markdown), "--baseline", str(baseline)]
+                    )
+                with redirect_stderr(io.StringIO()) as bundle_stderr:
+                    bundle_code = validate_bundle_main(
+                        ["--markdown", str(markdown), "--baseline", str(baseline)]
+                    )
+                self.assertEqual(markdown_code, 1)
+                self.assertEqual(bundle_code, 1)
+                self.assertIn("关联用例与正文引用不一致", markdown_stderr.getvalue())
+                self.assertIn("关联用例与正文引用不一致", bundle_stderr.getvalue())
+
+        with tempfile.TemporaryDirectory() as directory:
+            directory_path = Path(directory)
+            markdown = directory_path / "cases.md"
+            markdown.write_text(V2_MARKDOWN, encoding="utf-8")
+            for payload, expected in (({**valid_ir(), "meta": {**valid_ir()["meta"], "case_count": 1}}, "meta.case_count"), (None, "IR 根节点必须是对象")):
+                with self.subTest(expected=expected):
+                    baseline = directory_path / "baseline.json"
+                    baseline.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+                    with redirect_stderr(io.StringIO()) as markdown_stderr:
+                        markdown_code = validate_markdown_main(
+                            [str(markdown), "--baseline", str(baseline)]
+                        )
+                    with redirect_stderr(io.StringIO()) as bundle_stderr:
+                        bundle_code = validate_bundle_main(
+                            ["--markdown", str(markdown), "--baseline", str(baseline)]
+                        )
+                    self.assertEqual(markdown_code, 1)
+                    self.assertEqual(bundle_code, 1)
+                    self.assertIn(expected, markdown_stderr.getvalue())
+                    self.assertIn(expected, bundle_stderr.getvalue())
+
+    def test_traceability_tables_reject_extra_columns_without_empty_cascade(self):
+        covered = V2_MARKDOWN.replace(
+            "| TRACE-REG-001 | 注册需求.md | 1.1 手机号 | 手机号必须为11位数字 | TC-ZC-001 |",
+            "| TRACE-REG-001 | 注册需求.md | 1.1 手机号 | 手机号必须为11位数字 | TC-ZC-001 | extra |",
+        )
+        _, errors, _ = case_baseline.parse_markdown_text(covered)
+        self.assertTrue(any("列数过多" in error for error in errors), errors)
+        self.assertFalse(any("表格不得为空" in error for error in errors), errors)
+        self.assertTrue(any("列数过多" in error for error in validate(covered)), validate(covered))
+
+        pending = render_markdown(normalize_baseline(pending_ir())).replace(
+            "| TRACE-REG-Q01 | 注册需求.md | 1.2 超时 | 超时行为未定义 | 暂按失败处理 | 超时是否重试？ |",
+            "| TRACE-REG-Q01 | 注册需求.md | 1.2 超时 | 超时行为未定义 | 暂按失败处理 | 超时是否重试？ | extra |",
+        )
+        _, errors, _ = case_baseline.parse_markdown_text(pending)
+        self.assertTrue(any("列数过多" in error for error in errors), errors)
+        self.assertFalse(any("表格不得为空" in error for error in errors), errors)
+
+        with tempfile.TemporaryDirectory() as directory:
+            markdown_path = Path(directory) / "cases.md"
+            output = Path(directory) / "exported.json"
+            markdown_path.write_text(covered, encoding="utf-8")
+            with redirect_stderr(io.StringIO()):
+                export_code = case_baseline.main(
+                    ["export", "--markdown", str(markdown_path), "--output", str(output)]
+                )
+                sync_code = sync_artifacts_main(["--from-markdown", str(markdown_path)])
+            self.assertEqual(export_code, 1)
+            self.assertEqual(sync_code, 1)
+            self.assertFalse(output.exists())
+
+    def test_merge_duplicate_trace_ids_keeps_conflicting_rows(self):
+        first = deepcopy(TraceabilityAndBaselineTests.COVERED)
+        same = deepcopy(first)
+        same["case_ids"] = ["TC-A-002"]
+        conflicts = [deepcopy(first), {**deepcopy(first), "rule": "另一条规则"}]
+
+        merged = _merge_duplicate_entries([first, same], [])
+        self.assertEqual(len(merged), 1)
+        self.assertEqual(merged[0]["case_ids"], ["TC-A-001", "TC-A-002"])
+
+        for conflict in (conflicts, [deepcopy(first), {**deepcopy(first), "status": "待确认"}]):
+            with self.subTest(conflict=conflict[1].get("rule", conflict[1].get("status"))):
+                kept = _merge_duplicate_entries(conflict, [])
+                self.assertEqual(len(kept), 2)
+
+    def test_export_rejects_inconsistent_dual_sources_without_output(self):
+        mutations = (
+            ("requirement_name", lambda workbook: workbook["生成说明"].__setitem__("B2", "其他需求")),
+            ("case", lambda workbook: workbook["测试用例"].__setitem__("C3", "[注册模块] 其他标题")),
+            ("traceability", lambda workbook: workbook["需求追溯"].__setitem__("D3", "另一条规则")),
+        )
+        for label, mutate in mutations:
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as directory:
+                directory_path = Path(directory)
+                baseline = directory_path / "ir.json"
+                markdown = directory_path / "cases.md"
+                excel = directory_path / "cases.xlsx"
+                baseline.write_text(
+                    json.dumps(valid_ir(), ensure_ascii=False), encoding="utf-8"
+                )
+                self.assertEqual(
+                    render_cases_main(
+                        [
+                            "--baseline",
+                            str(baseline),
+                            "--markdown",
+                            str(markdown),
+                            "--excel",
+                            str(excel),
+                        ]
+                    ),
+                    0,
+                )
+                workbook = load_workbook(excel)
+                try:
+                    mutate(workbook)
+                    workbook.save(excel)
+                finally:
+                    workbook.close()
+                output = directory_path / "must-not-exist.json"
+                with redirect_stderr(io.StringIO()):
+                    code = case_baseline.main(
+                        [
+                            "export",
+                            "--markdown",
+                            str(markdown),
+                            "--excel",
+                            str(excel),
+                            "--output",
+                            str(output),
+                        ]
+                    )
+                self.assertEqual(code, 1)
+                self.assertFalse(output.exists())
+
+    def test_conflicting_excel_trace_ids_block_export_and_sync_without_writes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            directory_path = Path(directory)
+            baseline = directory_path / "ir.json"
+            markdown = directory_path / "cases.md"
+            excel = directory_path / "cases.xlsx"
+            baseline.write_text(json.dumps(valid_ir(), ensure_ascii=False), encoding="utf-8")
+            self.assertEqual(
+                render_cases_main(
+                    ["--baseline", str(baseline), "--markdown", str(markdown), "--excel", str(excel)]
+                ),
+                0,
+            )
+
+            workbook = load_workbook(excel)
+            sheet = workbook["需求追溯"]
+            sheet.append([sheet.cell(3, column).value for column in range(1, 6)])
+            sheet["D4"] = "冲突的追溯规则"
+            workbook.save(excel)
+            workbook.close()
+            before = {
+                path: hashlib.sha256(path.read_bytes()).digest()
+                for path in (markdown, excel)
+            }
+            output = directory_path / "must-not-exist.json"
+
+            with redirect_stderr(io.StringIO()) as export_stderr:
+                export_code = case_baseline.main(
+                    ["export", "--excel", str(excel), "--output", str(output)]
+                )
+            with redirect_stderr(io.StringIO()) as sync_stderr:
+                sync_code = sync_artifacts_main(
+                    ["--from-markdown", str(markdown), "--excel", str(excel)]
+                )
+
+            self.assertEqual(export_code, 1)
+            self.assertEqual(sync_code, 1)
+            self.assertIn("冲突的重复追溯 ID", export_stderr.getvalue())
+            self.assertIn("冲突的重复追溯 ID", sync_stderr.getvalue())
+            self.assertFalse(output.exists())
+            self.assertEqual(
+                {path: hashlib.sha256(path.read_bytes()).digest() for path in before},
+                before,
+            )
+
     def test_cli_validates_and_fixes(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "cases.md"
@@ -799,6 +1186,63 @@ class ExcelV2Tests(unittest.TestCase):
             "只允许 A–B 两列",
         )
 
+    def test_info_sheet_requires_fixed_order_and_rejects_unknown_rows(self):
+        self._assert_error(
+            lambda workbook: (
+                setattr(workbook["生成说明"]["A2"], "value", "上线日期"),
+                setattr(workbook["生成说明"]["A3"], "value", "需求名称"),
+            ),
+            "第 2–6 行必须依次",
+        )
+        self._assert_error(
+            lambda workbook: workbook["生成说明"].__setitem__("A7", "未知字段"),
+            "未知字段或多余内容",
+        )
+        self._assert_error(
+            lambda workbook: workbook["生成说明"].__setitem__("B7", "多余内容"),
+            "未知字段或多余内容",
+        )
+
+    def test_sheet_name_validation_and_blank_fallback(self):
+        validator = case_baseline.validate_sheet_name
+        for name in ("", "   ", "x" * 32, "a/b", "a\\b", "a:b", "a?b", "a*b", "a[b", "a]b", "a\nb", "'name", "name'"):
+            with self.subTest(name=name):
+                self.assertTrue(validator(name), name)
+        self.assertTrue(any("不能为空" in error for error in validator("   ")))
+        self.assertEqual(validator("合法名称"), [])
+        for name in ("x" * 32, "非法/名称", "'首引号", "尾引号'"):
+            with self.subTest(meta_sheet_name=name):
+                ir = valid_ir()
+                ir["meta"]["sheet_name"] = name
+                self.assertTrue(
+                    any("meta.sheet_name" in error for error in validate_baseline(ir)),
+                    validate_baseline(ir),
+                )
+                with self.assertRaises(ValueError):
+                    build_workbook_from_ir(ir)
+        workbook = build_workbook_from_ir(valid_ir(), sheet_name="   ")
+        try:
+            self.assertIn("测试用例", workbook.sheetnames)
+        finally:
+            workbook.close()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "cases.xlsx"
+            save_workbook_atomic(build_workbook_from_ir(valid_ir()), path)
+            self.assertTrue(validate_excel_file(path, sheet_name=" "))
+
+    def test_schema_version_must_be_exact_string_when_present(self):
+        for value in ("99.0", 2.0, None):
+            with self.subTest(value=value):
+                ir = valid_ir()
+                ir["schema_version"] = value
+                self.assertTrue(
+                    any("schema_version 必须为字符串 \"2.0\"" in error for error in validate_baseline(ir)),
+                    validate_baseline(ir),
+                )
+        ir = valid_ir()
+        ir.pop("schema_version")
+        self.assertEqual(validate_baseline(ir), [])
+
     def test_traceability_sheet_rules(self):
         self._assert_error(
             lambda workbook: workbook["需求追溯"].delete_rows(3),
@@ -1078,6 +1522,23 @@ class RoundTripAndSyncTests(unittest.TestCase):
             self.assertNotIn("TC-ZC-007", content)
             sheet = load_workbook(excel)["测试用例"]
             self.assertEqual([sheet["B3"].value, sheet["B4"].value], ["TC-ZC-001", "TC-ZC-002"])
+
+    def test_sync_rejects_cross_requirement_or_date_metadata(self):
+        for field, value in (("B2", "其他需求"), ("B3", "2026-11-25")):
+            with self.subTest(cell=field), tempfile.TemporaryDirectory() as directory:
+                directory_path = Path(directory)
+                _, _, markdown, excel = self._render(directory_path, valid_ir())
+                workbook = load_workbook(excel)
+                try:
+                    workbook["生成说明"][field] = value
+                    workbook.save(excel)
+                finally:
+                    workbook.close()
+                before = hashlib.sha256(markdown.read_bytes() + excel.read_bytes()).digest()
+                code = self._sync(markdown, excel)
+                after = hashlib.sha256(markdown.read_bytes() + excel.read_bytes()).digest()
+                self.assertEqual(code, 1)
+                self.assertEqual(after, before)
 
     def test_sync_keeps_existing_excel_meta(self):
         ir = valid_ir()
@@ -1409,6 +1870,7 @@ class RoundTripAndSyncTests(unittest.TestCase):
             )
             baseline = directory_path / "ir.json"
             markdown = directory_path / "cases.md"
+            markdown_only = directory_path / "markdown-only.md"
             exported = directory_path / "exported.json"
             baseline.write_text(
                 json.dumps(valid_ir(), ensure_ascii=False), encoding="utf-8"
@@ -1435,6 +1897,13 @@ class RoundTripAndSyncTests(unittest.TestCase):
                     str(baseline),
                     "--markdown",
                     str(markdown),
+                ),
+                (
+                    str(ROOT / "scripts" / "render_markdown_cases.py"),
+                    "--baseline",
+                    str(baseline),
+                    "--output",
+                    str(markdown_only),
                 ),
                 (str(ROOT / "scripts" / "validate_markdown_lists.py"), str(markdown)),
                 (
@@ -1490,8 +1959,11 @@ class RoundTripAndSyncTests(unittest.TestCase):
             with self.subTest(field=field), tempfile.TemporaryDirectory() as directory:
                 _, _, markdown, excel = self._render(Path(directory), valid_ir())
                 workbook = load_workbook(excel)
-                mutate(workbook)
-                workbook.save(excel)
+                try:
+                    mutate(workbook)
+                    workbook.save(excel)
+                finally:
+                    workbook.close()
                 errors = validate_bundle(markdown_path=markdown, excel_path=excel)
                 direct_differences = case_baseline.describe_ir_differences(
                     valid_ir(), parse_excel_to_ir(excel)[0], "Markdown", "Excel"
@@ -1513,13 +1985,112 @@ class RoundTripAndSyncTests(unittest.TestCase):
             code, _, markdown, excel = self._render(Path(directory), valid_ir())
             self.assertEqual(code, 0)
             workbook = load_workbook(excel)
-            workbook["测试用例"].freeze_panes = None
-            workbook.save(excel)
+            try:
+                workbook["测试用例"].freeze_panes = None
+                workbook.save(excel)
+            finally:
+                workbook.close()
             self.assertTrue(validate_bundle(markdown_path=markdown, excel_path=excel))
             coverage = validate_bundle(
                 markdown_path=markdown, excel_path=excel, coverage_only=True
             )
         self.assertEqual(coverage, [])
+
+    def test_bundle_coverage_only_skips_baseline_validation_after_parse_error(self):
+        markdown_ir = valid_ir()
+        excel_ir = valid_ir()
+        with (
+            mock.patch(
+                "validate_traceability_bundle.parse_markdown_to_ir",
+                return_value=(markdown_ir, ["markdown parse error"], []),
+            ),
+            mock.patch(
+                "validate_traceability_bundle.parse_excel_to_ir",
+                return_value=(excel_ir, [], []),
+            ),
+            mock.patch(
+                "validate_traceability_bundle.validate_baseline",
+                wraps=validate_baseline,
+            ) as validate_mock,
+        ):
+            errors = validate_bundle(
+                markdown_path=Path("cases.md"),
+                excel_path=Path("cases.xlsx"),
+                coverage_only=True,
+            )
+        self.assertIn("markdown parse error", errors)
+        self.assertEqual(validate_mock.call_count, 1)
+
+    def test_bundle_coverage_only_runs_semantic_validation_after_clean_parse(self):
+        ir = valid_ir()
+        ir["cases"][0]["traceability_refs"] = ["TRACE-MISSING"]
+        with (
+            mock.patch(
+                "validate_traceability_bundle.parse_markdown_to_ir",
+                return_value=(ir, [], []),
+            ),
+            mock.patch(
+                "validate_traceability_bundle.parse_excel_to_ir",
+                return_value=(ir, [], []),
+            ),
+        ):
+            errors = validate_bundle(
+                markdown_path=Path("cases.md"),
+                excel_path=Path("cases.xlsx"),
+                coverage_only=True,
+            )
+        self.assertTrue(any("不存在的追溯 ID" in error for error in errors), errors)
+
+    def test_bundle_coverage_only_rejects_semantic_errors_in_both_sources(self):
+        cases = []
+
+        missing_case = valid_ir()
+        missing_case["traceability"][0]["case_ids"] = ["TC-WRONG-999"]
+        cases.append(("不存在的用例 ID", missing_case, "TC-WRONG-999"))
+
+        pending_reference = valid_ir()
+        pending_reference["traceability"].append(
+            {
+                "id": "TRACE-REG-Q01",
+                "source": "注册需求.md",
+                "location": "1.2 超时",
+                "status": "待确认",
+                "issue": "超时行为未定义",
+                "assumption": "暂按失败处理",
+                "question": "超时是否重试？",
+            }
+        )
+        pending_reference["cases"][0]["traceability_refs"] = ["TRACE-REG-Q01"]
+        cases.append(("引用待确认条目", pending_reference, "不得引用待确认条目"))
+
+        placeholder = valid_ir()
+        placeholder["cases"][0]["steps"] = ["[待确认]"]
+        cases.append(("残留待确认标记", placeholder, "不得保留 [待确认] 标记"))
+
+        duplicate_case_id = valid_ir_two_cases()
+        duplicate_case_id["cases"][1]["id"] = duplicate_case_id["cases"][0]["id"]
+        duplicate_case_id["traceability"][0]["case_ids"] = ["TC-ZC-001"]
+        cases.append(("重复用例 ID", duplicate_case_id, "用例 ID 重复"))
+
+        for label, ir, expected in cases:
+            with self.subTest(error=label):
+                with (
+                    mock.patch(
+                        "validate_traceability_bundle.parse_markdown_to_ir",
+                        return_value=(deepcopy(ir), [], []),
+                    ),
+                    mock.patch(
+                        "validate_traceability_bundle.parse_excel_to_ir",
+                        return_value=(deepcopy(ir), [], []),
+                    ),
+                ):
+                    errors = validate_bundle(
+                        markdown_path=Path("cases.md"),
+                        excel_path=Path("cases.xlsx"),
+                        coverage_only=True,
+                    )
+                self.assertTrue(any(expected in error for error in errors), errors)
+
 
     def test_bundle_requires_a_file(self):
         self.assertEqual(validate_bundle(), ["必须提供 Markdown 或 Excel 至少一个文件。"])
@@ -2119,10 +2690,17 @@ class CaseBaselineTests(unittest.TestCase):
             + pending_header
             + "| :--- | :--- | :--- | :--- | :--- | :--- |\n"
         )
+        blank_data_row = (
+            "\n### 待确认项\n\n"
+            + pending_header
+            + "| :--- | :--- | :--- | :--- | :--- | :--- |\n"
+            + "|   |   |   |   |   |   |\n"
+        )
         unknown_heading = "\n### 其他小节\n\n| a | b |\n| - | - |\n"
         for suffix, expected in (
             (empty_separator, "缺少标准分隔行"),
             (empty_table, "表格不得为空"),
+            (blank_data_row, "表格不得为空"),
             (unknown_heading, "缺少 ### 需求追溯表"),
         ):
             with self.subTest(expected=expected):
@@ -2841,6 +3419,13 @@ class ValidationUtilsTests(unittest.TestCase):
         self.assertEqual(escape_md_table_cell("a|b"), "a\\|b")
         self.assertEqual(escape_md_table_cell(None), "")
         self.assertEqual(split_md_table_row("| a \\| b | c |"), ["a | b", "c"])
+
+    def test_md_table_cells_round_trip_backslashes_and_detect_unescaped_pipe(self):
+        for value in ("a|b", r"a\|b", r"a\\|b", "foo\\", r"C:\dir\file"):
+            with self.subTest(value=value):
+                encoded = escape_md_table_cell(value)
+                self.assertEqual(split_md_table_row(f"| {encoded} | tail |"), [value, "tail"])
+        self.assertEqual(split_md_table_row(r"| a \\| b |"), ["a " + "\\", "b"])
 
     def test_estimate_row_height_normalizes_crlf(self):
         # Usable width is 38; a trailing "\r" would push this line onto a second row.
@@ -4254,6 +4839,124 @@ class InspectCatalogTests(unittest.TestCase):
             ["TC-ZC-001 | 注册模块 | 功能测试 | P0 | 合法手机号注册成功"],
         )
 
+    def test_case_detail_includes_module_group_and_polarity(self):
+        ir = valid_ir()
+        ir["cases"][0].update({"group": "示例功能", "polarity": "正向"})
+        with tempfile.TemporaryDirectory() as directory:
+            baseline, markdown, excel = self._render(Path(directory), ir)
+            baseline_lines, baseline_errors = inspect_artifacts(
+                baseline_path=baseline, ids=["TC-ZC-001"]
+            )
+            markdown_lines, markdown_errors = inspect_artifacts(
+                markdown_path=markdown, ids=["TC-ZC-001"]
+            )
+            excel_lines, excel_errors = inspect_artifacts(
+                excel_path=excel, ids=["TC-ZC-001"]
+            )
+            merged_lines, merged_errors = inspect_artifacts(
+                excel_path=excel,
+                baseline_path=baseline,
+                merged=True,
+                ids=["TC-ZC-001"],
+            )
+        self.assertEqual(baseline_errors, [])
+        self.assertEqual(markdown_errors, [])
+        self.assertEqual(excel_errors, [])
+        self.assertEqual(merged_errors, [])
+        expected = "模块：注册模块；分组：示例功能；极性：正向"
+        self.assertIn(expected, baseline_lines)
+        self.assertIn(expected, markdown_lines)
+        self.assertIn("模块：注册模块；分组：Excel 不含分组（以 Markdown/IR 为准）；极性：Excel 不含极性（以 Markdown/IR 为准）", excel_lines)
+        self.assertIn(expected, merged_lines)
+
+    def test_merged_excel_and_ir_uses_known_empty_group_without_excel_hint(self):
+        ir = valid_ir()
+        ir["cases"][0]["group"] = ""
+        with tempfile.TemporaryDirectory() as directory:
+            baseline, _markdown, excel = self._render(Path(directory), ir)
+            lines, errors = inspect_artifacts(
+                excel_path=excel,
+                baseline_path=baseline,
+                merged=True,
+                ids=["TC-ZC-001"],
+            )
+        self.assertEqual(errors, [])
+        self.assertIn("模块：注册模块；分组：（无）；极性：正向", lines)
+        self.assertFalse(any("Excel 不含分组" in line for line in lines), lines)
+
+    def test_markdown_and_baseline_single_source_use_empty_group_label(self):
+        ir = valid_ir()
+        ir["cases"][0]["group"] = ""
+        with tempfile.TemporaryDirectory() as directory:
+            baseline, markdown, _excel = self._render(Path(directory), ir)
+            markdown_lines, markdown_errors = inspect_artifacts(
+                markdown_path=markdown, ids=["TC-ZC-001"]
+            )
+            baseline_lines, baseline_errors = inspect_artifacts(
+                baseline_path=baseline, ids=["TC-ZC-001"]
+            )
+        self.assertEqual(markdown_errors, [])
+        self.assertEqual(baseline_errors, [])
+        expected = "模块：注册模块；分组：（无）；极性：正向"
+        self.assertIn(expected, markdown_lines)
+        self.assertIn(expected, baseline_lines)
+
+    def test_draft_inspect_summary_reports_draft_traceability(self):
+        ir = valid_ir()
+        ir["traceability"][0]["status"] = " 待覆盖 "
+        ir["traceability"][0].pop("case_ids")
+        lines = case_baseline._inspect_summary(ir, "Baseline IR", [], list_catalog=False)
+        self.assertIn("已覆盖追溯：0 条；待覆盖（起草态）：1 条；待确认：0 条", lines)
+
+    def test_merged_inspect_signatures_normalize_malformed_refs(self):
+        markdown_ir = valid_ir()
+        excel_ir = valid_ir()
+        baseline_ir = valid_ir()
+        baseline_ir["traceability"][0]["status"] = " 待覆盖 "
+        baseline_ir["traceability"][0].pop("case_ids")
+        baseline_ir["cases"][0]["traceability_refs"] = [None, " TRACE-REG-001 "]
+        lines = case_baseline._merged_sources(
+            [
+                ("Markdown", markdown_ir),
+                ("Excel", excel_ir),
+                ("Baseline IR", baseline_ir),
+            ],
+            None,
+            [],
+            None,
+        )
+        self.assertFalse(any(line.startswith("警告：跨源摘要不一致") for line in lines), lines)
+        baseline_ir["cases"][0]["traceability_refs"] = "TRACE-REG-001"
+        lines = case_baseline._merged_sources(
+            [("Markdown", markdown_ir), ("Excel", excel_ir), ("Baseline IR", baseline_ir)],
+            None,
+            [],
+            None,
+        )
+        self.assertTrue(any(line.startswith("警告：跨源摘要不一致") for line in lines), lines)
+
+    def test_merged_inspect_flags_orphan_draft_traceability(self):
+        markdown_ir = valid_ir()
+        excel_ir = valid_ir()
+        baseline_ir = valid_ir()
+        baseline_ir["traceability"][0]["status"] = "待覆盖"
+        baseline_ir["traceability"][0].pop("case_ids", None)
+        baseline_ir["cases"][0]["traceability_refs"] = []
+        lines = case_baseline._merged_sources(
+            [
+                ("Markdown", markdown_ir),
+                ("Excel", excel_ir),
+                ("Baseline IR", baseline_ir),
+            ],
+            None,
+            [],
+            None,
+        )
+        self.assertIn(
+            "警告：跨源摘要不一致（已覆盖追溯数）。",
+            lines,
+        )
+
     def test_baseline_ir_sorts_tree_order_and_derives_case_ids(self):
         with tempfile.TemporaryDirectory() as directory:
             baseline = self._write_ir(Path(directory), interleaved_ir())
@@ -4912,6 +5615,375 @@ class TitleConsistencyTests(unittest.TestCase):
             self.assertIn(
                 "# 测试用例 - 2026-11-25 - [注册]",
                 markdown.read_text(encoding="utf-8"),
+            )
+
+
+class StageThreeResourceAndOutputTests(unittest.TestCase):
+    def _write_workbook(self, path: Path, *, include_main: bool = True) -> None:
+        workbook = build_workbook_from_ir(valid_ir())
+        if not include_main:
+            workbook.remove(workbook["测试用例"])
+        save_workbook_atomic(workbook, path)
+
+    def test_parse_excel_closes_workbook_on_success_and_early_return(self):
+        import openpyxl
+
+        for sheet_name, expected_error in (
+            ("测试用例", None),
+            ("不存在", "缺少主工作表"),
+        ):
+            with self.subTest(sheet_name=sheet_name), tempfile.TemporaryDirectory() as d:
+                path = Path(d) / "cases.xlsx"
+                self._write_workbook(path)
+                real_load = openpyxl.load_workbook
+                loaded = []
+
+                def load(*args, **kwargs):
+                    workbook = real_load(*args, **kwargs)
+                    close = mock.Mock(wraps=workbook.close)
+                    workbook.close = close
+                    loaded.append((workbook, close))
+                    return workbook
+
+                with mock.patch.object(case_baseline, "_require_openpyxl", return_value=mock.Mock(load_workbook=load)):
+                    _ir, errors, _warnings = parse_excel_to_ir(path, sheet_name=sheet_name)
+                self.assertEqual(len(loaded), 1)
+                loaded[0][1].assert_called_once_with()
+                if expected_error:
+                    self.assertTrue(any(expected_error in error for error in errors), errors)
+                else:
+                    self.assertEqual(errors, [])
+
+    def test_parse_excel_closes_workbook_after_header_error(self):
+        import openpyxl
+
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "cases.xlsx"
+            workbook = build_workbook_from_ir(valid_ir())
+            workbook["测试用例"]["B2"] = "错误表头"
+            save_workbook_atomic(workbook, path)
+            real_load = openpyxl.load_workbook
+            closed = []
+
+            def load(*args, **kwargs):
+                loaded = real_load(*args, **kwargs)
+                close = mock.Mock(wraps=loaded.close)
+                loaded.close = close
+                closed.append(close)
+                return loaded
+
+            with mock.patch.object(case_baseline, "_require_openpyxl", return_value=mock.Mock(load_workbook=load)):
+                _ir, errors, _warnings = parse_excel_to_ir(path)
+            self.assertTrue(any("无法识别的工作表表头" in error for error in errors), errors)
+            closed[0].assert_called_once_with()
+
+    def test_inspect_loads_excel_only_once(self):
+        import openpyxl
+
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "cases.xlsx"
+            self._write_workbook(path)
+            real_load = openpyxl.load_workbook
+            with mock.patch.object(openpyxl, "load_workbook", wraps=real_load) as load:
+                _lines, errors = inspect_artifacts(excel_path=path)
+            self.assertEqual(errors, [])
+            self.assertEqual(load.call_count, 1)
+
+    def test_inspect_merged_does_not_leak_sheet_names_when_excel_parse_fails(self):
+        with tempfile.TemporaryDirectory() as d:
+            directory = Path(d)
+            markdown = directory / "cases.md"
+            markdown.write_text(render_markdown(normalize_baseline(valid_ir())), encoding="utf-8")
+            excel = directory / "bad.xlsx"
+            self._write_workbook(excel)
+            lines, errors = inspect_artifacts(
+                markdown_path=markdown,
+                excel_path=excel,
+                sheet_name="不存在",
+                merged=True,
+            )
+            self.assertTrue(any("Excel: 工作簿缺少主工作表" in error for error in errors), errors)
+            markdown_summary = lines[lines.index("=== Markdown ===") :]
+            self.assertFalse(any(line.startswith("工作表：") for line in markdown_summary), lines)
+
+    def test_validate_excel_closes_workbook_on_success_and_missing_sheet(self):
+        import openpyxl
+
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "cases.xlsx"
+            self._write_workbook(path)
+            real_load = openpyxl.load_workbook
+            for sheet_name, expected_error in (("测试用例", None), ("不存在", "缺少名为")):
+                loaded = []
+
+                def load(*args, **kwargs):
+                    workbook = real_load(*args, **kwargs)
+                    close = mock.Mock(wraps=workbook.close)
+                    workbook.close = close
+                    loaded.append(close)
+                    return workbook
+
+                with self.subTest(sheet_name=sheet_name), mock.patch.object(openpyxl, "load_workbook", side_effect=load):
+                    errors = validate_excel_file(path, sheet_name=sheet_name)
+                expected_loads = 2 if expected_error is None else 1
+                self.assertEqual(len(loaded), expected_loads)
+                for close in loaded:
+                    close.assert_called_once_with()
+                if expected_error:
+                    self.assertTrue(any(expected_error in error for error in errors), errors)
+                else:
+                    self.assertEqual(errors, [])
+
+    def test_render_markdown_validates_before_creating_output(self):
+        with tempfile.TemporaryDirectory() as d:
+            directory = Path(d)
+            baseline = directory / "ir.json"
+            output = directory / "out" / "cases.md"
+            baseline.write_text(json.dumps(valid_ir(), ensure_ascii=False), encoding="utf-8")
+            before = set(directory.rglob("*"))
+            with mock.patch.object(render_markdown_cases, "validate_markdown", return_value=["自校验失败"], create=True) as validator:
+                code = render_markdown_main(["--baseline", str(baseline), "--output", str(output)])
+            self.assertEqual(code, 1)
+            validator.assert_called_once()
+            self.assertFalse(output.exists())
+            self.assertEqual(set(directory.rglob("*")), before)
+
+    def test_render_markdown_validation_failure_preserves_existing_output(self):
+        with tempfile.TemporaryDirectory() as d:
+            directory = Path(d)
+            baseline = directory / "ir.json"
+            output = directory / "cases.md"
+            baseline.write_text(json.dumps(valid_ir(), ensure_ascii=False), encoding="utf-8")
+            output.write_text("previous markdown", encoding="utf-8")
+            before = set(directory.iterdir())
+            with mock.patch.object(render_markdown_cases, "validate_markdown", return_value=["invalid"]):
+                code = render_markdown_main([
+                    "--baseline", str(baseline), "--output", str(output), "--force"
+                ])
+            self.assertEqual(code, 1)
+            self.assertEqual(output.read_text(encoding="utf-8"), "previous markdown")
+            self.assertEqual(set(directory.iterdir()), before)
+
+    def test_create_excel_validates_staged_file_before_commit(self):
+        with tempfile.TemporaryDirectory() as d:
+            directory = Path(d)
+            baseline = directory / "ir.json"
+            output = directory / "out" / "cases.xlsx"
+            baseline.write_text(json.dumps(valid_ir(), ensure_ascii=False), encoding="utf-8")
+            with mock.patch.object(create_excel_cases, "validate_excel_file", return_value=["自校验失败"], create=True), \
+                 mock.patch.object(create_excel_cases, "commit_files_atomic", wraps=commit_files_atomic, create=True) as commit:
+                code = create_excel_cases.main(["--baseline", str(baseline), "--output", str(output)])
+            self.assertEqual(code, 1)
+            commit.assert_not_called()
+            self.assertFalse(output.exists())
+            self.assertEqual(list(output.parent.glob(f".{output.name}.*")), [])
+
+    def _baseline_and_output(self, directory: Path) -> tuple[Path, Path]:
+        baseline = directory / "ir.json"
+        output = directory / "new" / "cases.xlsx"
+        baseline.write_text(json.dumps(valid_ir(), ensure_ascii=False), encoding="utf-8")
+        return baseline, output
+
+    def test_create_excel_failure_paths_leave_no_staged_files(self):
+        failures = (
+            ("mkdir", lambda: mock.patch.object(Path, "mkdir", side_effect=OSError("no write"))),
+            ("save", lambda: mock.patch.object(create_excel_cases, "save_workbook_atomic", side_effect=OSError("save failed"))),
+            ("validate exception", lambda: mock.patch.object(create_excel_cases, "validate_excel_file", side_effect=RuntimeError("validate failed"))),
+            ("unexpected exception", lambda: mock.patch.object(create_excel_cases, "validate_excel_file", side_effect=KeyError("unexpected"))),
+            ("commit error", lambda: mock.patch.object(create_excel_cases, "commit_files_atomic", return_value=["commit failed"])),
+        )
+        for label, patcher_factory in failures:
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as d:
+                baseline, output = self._baseline_and_output(Path(d))
+                with patcher_factory():
+                    code = create_excel_cases.main(["--baseline", str(baseline), "--output", str(output)])
+                self.assertEqual(code, 1)
+                if output.parent.exists():
+                    self.assertEqual(list(output.parent.iterdir()), [])
+
+    def test_create_excel_creates_parent_and_passes_custom_sheet_to_validator(self):
+        with tempfile.TemporaryDirectory() as d:
+            baseline, output = self._baseline_and_output(Path(d))
+            calls = []
+
+            def validate(path, sheet_name="测试用例"):
+                calls.append((Path(path), sheet_name))
+                return validate_excel_file(Path(path), sheet_name=sheet_name)
+
+            with mock.patch.object(create_excel_cases, "validate_excel_file", side_effect=validate):
+                code = create_excel_cases.main([
+                    "--baseline", str(baseline), "--output", str(output),
+                    "--sheet-name", "自定义用例", "--force",
+                ])
+            self.assertEqual(code, 0)
+            self.assertEqual(calls[0][1], "自定义用例")
+            self.assertTrue(output.is_file())
+            workbook = load_workbook(output)
+            try:
+                self.assertEqual(workbook.sheetnames[0], "自定义用例")
+            finally:
+                workbook.close()
+
+    def test_create_excel_validation_failure_preserves_existing_output(self):
+        with tempfile.TemporaryDirectory() as d:
+            baseline, output = self._baseline_and_output(Path(d))
+            output.parent.mkdir(parents=True)
+            output.write_bytes(b"previous")
+            before = output.read_bytes()
+            with mock.patch.object(create_excel_cases, "validate_excel_file", return_value=["invalid"]):
+                code = create_excel_cases.main([
+                    "--baseline", str(baseline), "--output", str(output), "--force"
+                ])
+            self.assertEqual(code, 1)
+            self.assertEqual(output.read_bytes(), before)
+            self.assertEqual(list(output.parent.glob(f".{output.name}.*")), [])
+
+
+class StageThreeCliWriteBackTests(unittest.TestCase):
+    def _write_raw(self, path: Path, raw: dict) -> None:
+        path.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
+
+    def test_assign_ids_preserves_omitted_derived_fields(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "ir.json"
+            raw = valid_ir()
+            raw["cases"][0]["id"] = "TC-NEW"
+            raw["traceability"][0].update(status="待覆盖", case_ids=[])
+            raw["traceability"][0].pop("case_ids")
+            raw["meta"].pop("title")
+            self._write_raw(path, raw)
+            self.assertEqual(case_baseline.main(["assign-ids", "--baseline", str(path)]), 0)
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            self.assertNotIn("title", saved["meta"])
+            self.assertNotIn("case_ids", saved["traceability"][0])
+            saved["meta"]["release_date"] = "2026-12-01"
+            path.write_text(json.dumps(saved, ensure_ascii=False), encoding="utf-8")
+            self.assertEqual(
+                case_baseline.main(["check", "--baseline", str(path), "--draft"]), 0
+            )
+
+    def test_assign_ids_rejects_unsupported_raw_structure_without_write(self):
+        for mutate, expected in (
+            (lambda raw: raw["meta"].update(case_count=1), "case_count"),
+            (lambda raw: raw.update(schema_version=2.0), "schema_version"),
+            (lambda raw: raw.update(schema_version="99.0"), "schema_version"),
+            (lambda raw: raw.update(schema_version=None), "schema_version"),
+            (lambda raw: raw["cases"][0].update(preconditions=[]), "不支持字段"),
+            (lambda raw: raw.update(traceability="bad"), "traceability"),
+            (lambda raw: raw["traceability"][0].update(case_titles=[]), "case_titles"),
+            (lambda raw: raw["traceability"][0].update(case_ids="TC-A"), "case_ids 必须为数组"),
+            (lambda raw: raw["traceability"][0].update(case_ids=7), "case_ids 必须为数组"),
+        ):
+            with self.subTest(expected=expected), tempfile.TemporaryDirectory() as d:
+                path = Path(d) / "ir.json"
+                raw = valid_ir()
+                mutate(raw)
+                self._write_raw(path, raw)
+                before = hashlib.sha256(path.read_bytes()).hexdigest()
+                stderr = io.StringIO()
+                with redirect_stderr(stderr):
+                    code = case_baseline.main(["assign-ids", "--baseline", str(path)])
+                self.assertEqual(code, 1)
+                self.assertIn(expected, stderr.getvalue())
+                self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), before)
+
+    def test_check_id_prefix_requires_draft_assign_ids(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "ir.json"
+            self._write_raw(path, valid_ir())
+            with self.assertRaises(SystemExit) as raised:
+                case_baseline.main(["check", "--baseline", str(path), "--id-prefix", "TC-X"])
+            self.assertEqual(raised.exception.code, 2)
+
+    def test_check_draft_assign_ids_prefix_is_simulated_without_writeback(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "ir.json"
+            raw = valid_ir()
+            raw["cases"][0]["id"] = "TC-NEW"
+            self._write_raw(path, raw)
+            before = hashlib.sha256(path.read_bytes()).hexdigest()
+            stdout = io.StringIO()
+            with redirect_stdout(stdout):
+                code = case_baseline.main([
+                    "check", "--baseline", str(path), "--draft", "--assign-ids",
+                    "--id-prefix", "TC-DEMO",
+                ])
+            self.assertEqual(code, 0)
+            self.assertIn("TC-DEMO-001", stdout.getvalue())
+            self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), before)
+
+    def test_renumber_preserves_raw_fields_and_matches_shared_algorithm(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "ir.json"
+            raw = valid_ir_two_cases()
+            raw["cases"][0].update(id="OLD-9", module="模块甲", group="第二组")
+            raw["cases"][1].update(id="NEW-7", module="模块乙", group="第一组")
+            third = deepcopy(raw["cases"][0])
+            third.update(id="LEGACY", module="模块甲", group="第一组", title="额外旧格式用例")
+            raw["cases"].append(third)
+            raw["meta"].pop("title")
+            raw["traceability"][0]["case_ids"] = [" OLD-9 ", "LEGACY ", " NEW-7 ", "OLD-9"]
+            original_cases = deepcopy(raw["cases"])
+            original_meta = deepcopy(raw["meta"])
+            original_trace = deepcopy(raw["traceability"])
+            expected_cases = [case_baseline.normalize_case(case) for case in raw["cases"]]
+            expected_trace = deepcopy(raw["traceability"])
+            expected_trace[0]["case_ids"] = [value.strip() for value in expected_trace[0]["case_ids"]]
+            expected_mapping = renumber_cases(expected_cases, expected_trace)
+            self._write_raw(path, raw)
+
+            self.assertEqual(case_baseline.main(["renumber", "--baseline", str(path)]), 0)
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            self.assertNotIn("title", saved["meta"])
+            self.assertEqual(saved["meta"], original_meta)
+            self.assertEqual([case["id"] for case in saved["cases"]], [case["id"] for case in expected_cases])
+            self.assertEqual(saved["traceability"][0]["case_ids"], expected_trace[0]["case_ids"])
+            original_by_title = {case["title"]: case for case in original_cases}
+            for saved_case in saved["cases"]:
+                original_case = deepcopy(original_by_title[saved_case["title"]])
+                original_case["id"] = saved_case["id"]
+                self.assertEqual(saved_case, original_case)
+            expected_trace_raw = original_trace[0]
+            expected_trace_raw["case_ids"] = expected_trace[0]["case_ids"]
+            self.assertEqual(saved["traceability"][0], expected_trace_raw)
+            self.assertEqual(set(expected_mapping), {"OLD-9", "NEW-7", "LEGACY"})
+
+    def test_renumber_does_not_inject_omitted_case_ids(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "ir.json"
+            raw = valid_ir()
+            raw["meta"].pop("title")
+            raw["traceability"][0].pop("case_ids")
+            self._write_raw(path, raw)
+            self.assertEqual(case_baseline.main(["renumber", "--baseline", str(path)]), 0)
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            self.assertNotIn("title", saved["meta"])
+            self.assertNotIn("case_ids", saved["traceability"][0])
+
+    def test_renumber_normalizes_case_ids_in_traceability_dict_values(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "ir.json"
+            raw = valid_ir_two_cases()
+            raw["cases"][0]["id"] = "OLD-8"
+            raw["cases"][1]["id"] = "NEW-4"
+            covered = raw["traceability"][0]
+            covered["case_ids"] = [" OLD-8 ", " NEW-4 ", "OLD-8"]
+            pending = {
+                "id": "TRACE-Q01",
+                "status": "待确认",
+                "case_ids": [" OLD-8 "],
+            }
+            raw["traceability"] = {covered["id"]: covered, pending["id"]: pending}
+            self._write_raw(path, raw)
+
+            self.assertEqual(case_baseline.main(["renumber", "--baseline", str(path)]), 0)
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(
+                saved["traceability"]["TRACE-REG-001"]["case_ids"],
+                ["OLD-001", "NEW-001"],
+            )
+            self.assertEqual(
+                saved["traceability"]["TRACE-Q01"]["case_ids"], [" OLD-8 "]
             )
 
 

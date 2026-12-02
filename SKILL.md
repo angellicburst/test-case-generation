@@ -1,9 +1,9 @@
 ---
 name: test-case-generation
 description: >
-  当用户基于需求文档、设计文档、接口说明、原型图或明确的需求描述生成 Markdown 或 Excel (.xlsx) 格式的测试用例时使用本技能；即使用户只说“写用例”但已提供足以拆分测试点的需求材料，也应使用。
-  技能生成可执行、可验证、可追溯的本地用例文件。
-  不用于仅做需求评审、测试分析、测试计划、缺陷分析，或未提供需求材料的泛泛测试用例咨询。
+  当用户基于需求文档、设计文档、接口说明、原型图或明确的需求描述生成 Markdown 或 Excel (.xlsx) 格式的测试用例，或对既有本技能测试用例执行需求变更维护、待确认项回复落位、改稿后双格式同步与规范校验时使用本技能；即使用户只说“写用例”但已提供足以拆分测试点的需求材料，也应使用。
+  技能生成并维护可执行、可验证、可追溯的本地用例文件。
+  不用于仅做需求评审、测试分析、测试计划、缺陷分析，或未提供需求材料与目标用例文件的泛泛测试用例咨询。
 ---
 
 # 测试用例生成
@@ -62,25 +62,25 @@ description: >
 
 - 汇报每个工作表/文件的名称、数量与路径，逐项展示 `待确认` 的来源/定位、未明确项、假设与确认问题，无待确认项时明确说明；数据取自 `inspect [--merged]` 输出（含工作表列表与 `补充说明`，全量用例/追溯目录用 `--list`），禁止凭记忆估算或省略。汇报中向用户抛出的任何影响测试范围或用例断言的待裁决判断或衍生假设，必须先写入产物 `待确认项`，关联用例的确定性预期不得依赖该未确认假设；严禁产物 `待确认` 归零而汇报另提待裁决问题（见[追溯规范](references/traceability-matrix.md#待确认项的记录与收敛)）。
 - 交付目录只保留最终 `.md`/`.xlsx`，不保留临时 IR 或 JSON 矩阵。
-- 确认变更：IR 仍在则直接改，改后重走第 5 步（自检 → `render_cases.py --assign-ids --force` → `inspect --merged --ids <修改/新增 ID> --trace-ids <涉及追溯 ID>` → 抽查无误、待确认归零且汇报无待裁决后续变更后 `cleanup`）；有待确认/待复核分歧而留 IR 时，不得清零交付物中的 `待确认`。无 IR 时用 `case_baseline.py export` 导出到临时目录再改再渲染；微调 Markdown 用 `sync_artifacts.py`（见[测试规则](references/test-rules.md#确认维护)）。首轮已对外汇报后默认保持既有 ID 稳定（新增取现有最大值 +1、删除保留跳号），未经用户明确要求不得擅自重排（见[测试规则](references/test-rules.md#用例-id-稳定策略)）；重排 ID 与用例树规则见[Markdown 规范](references/markdown-format.md#人工改稿与维护)。
+- 确认变更：IR 仍在则直接改，改后重走第 5 步；若新增占位 ID 且需保留临时 IR，先执行 `case_baseline.py assign-ids --baseline "<ir.json>" [--id-prefix ...]` 固化 ID，再执行 `render_cases.py --force`；仅当本轮即收敛并清理 IR 时，可直接执行 `render_cases.py --assign-ids --force`。随后用 `inspect --merged --ids <修改/新增 ID> --trace-ids <涉及追溯 ID>` 抽查，确认无误、待确认归零且汇报无待裁决后续变更后再 `cleanup`。有待确认/待复核分歧而留 IR 时，不得清零交付物中的 `待确认`。无 IR 时用 `case_baseline.py export` 导出到临时目录再改再渲染；微调 Markdown 用 `sync_artifacts.py`（见[测试规则](references/test-rules.md#确认维护)）。首轮已对外汇报后默认保持既有 ID 稳定（新增取现有最大值 +1、删除保留跳号），未经用户明确要求不得擅自重排（见[测试规则](references/test-rules.md#用例-id-稳定策略)）；重排 ID 与用例树规则见[Markdown 规范](references/markdown-format.md#人工改稿与维护)。
 
 ## 常用命令
 
 ```bash
-python "{技能根目录}/scripts/render_cases.py" --baseline "<ir.json>" [--markdown "<输出.md>"] [--excel "<输出.xlsx>"] [--assign-ids] [--force] [--cleanup-baseline]
-python "{技能根目录}/scripts/case_baseline.py" export [--markdown "<文件.md>"] [--excel "<文件.xlsx>"] --output "<ir.json>" [--force]
-python "{技能根目录}/scripts/case_baseline.py" check --baseline "<ir.json>" [--draft] [--assign-ids] [--require-excel-fields]
-python "{技能根目录}/scripts/case_baseline.py" inspect [--markdown "<文件.md>"] [--excel "<文件.xlsx>"] [--baseline "<ir.json>"] [--merged] [--list] [--ids ID1,ID2] [--trace-ids T1,T2]
+python "{技能根目录}/scripts/render_cases.py" --baseline "<ir.json>" [--markdown "<输出.md>"] [--excel "<输出.xlsx>"] [--assign-ids] [--id-prefix ...] [--force] [--cleanup-baseline]
+python "{技能根目录}/scripts/case_baseline.py" export [--markdown "<文件.md>"] [--excel "<文件.xlsx>"] [--sheet-name "测试用例"] --output "<ir.json>" [--force]
+python "{技能根目录}/scripts/case_baseline.py" check --baseline "<ir.json>" [--draft] [--assign-ids] [--id-prefix ...] [--require-excel-fields]
+python "{技能根目录}/scripts/case_baseline.py" inspect [--markdown "<文件.md>"] [--excel "<文件.xlsx>"] [--baseline "<ir.json>"] [--sheet-name "测试用例"] [--merged] [--list] [--ids ID1,ID2] [--trace-ids T1,T2]
 python "{技能根目录}/scripts/case_baseline.py" cleanup --baseline "<ir.json>"
 python "{技能根目录}/scripts/case_baseline.py" assign-ids --baseline "<ir.json>" [--id-prefix ...]
 python "{技能根目录}/scripts/case_baseline.py" renumber --baseline "<ir.json>" [--id-prefix ...]
-python "{技能根目录}/scripts/sync_artifacts.py" --from-markdown "<文件.md>" [--excel "<文件.xlsx>"] [--assign-ids] [--renumber] [--default-design-method "等价类划分"]
+python "{技能根目录}/scripts/sync_artifacts.py" --from-markdown "<文件.md>" [--excel "<文件.xlsx>"] [--sheet-name "测试用例"] [--assign-ids] [--id-prefix ...] [--renumber] [--default-design-method "等价类划分"]
 python "{技能根目录}/scripts/validate_markdown_lists.py" "<文件.md>" [--baseline "<ir.json>"] [--fix]
 python "{技能根目录}/scripts/validate_excel_cases.py" "<文件.xlsx>" [--sheet-name "测试用例"]
-python "{技能根目录}/scripts/validate_traceability_bundle.py" [--markdown "<文件.md>"] [--excel "<文件.xlsx>"] [--baseline "<ir.json>"] [--coverage-only]
+python "{技能根目录}/scripts/validate_traceability_bundle.py" [--markdown "<文件.md>"] [--excel "<文件.xlsx>"] [--baseline "<ir.json>"] [--sheet-name "测试用例"] [--coverage-only]
 ```
 
-`render_cases.py`、`export`、`inspect` 与跨格式校验至少指定一源；主路径 `render_cases.py` → `inspect [--merged]` → `cleanup`；`check` 的 `--assign-ids` 须配 `--draft`；`--coverage-only` 须同传双格式。`render_cases.py --assign-ids` 仅在本次渲染中分配 ID、不回写临时 IR；需固化回保留中的 IR 时，渲染前先执行 `case_baseline.py assign-ids --baseline "<ir.json>"`。`export` 导出的 `meta.title` 与 `case_ids` 均为派生字段，保留即可：`render_cases.py` 会自动重算 `case_ids`（勿在调默认 `check` 前删 `case_ids`）；修改 `release_date` 或 `requirement_name` 时须同步更新或删除 `meta.title`。
+`render_cases.py`、`export`、`inspect` 与跨格式校验至少指定一源；主路径 `render_cases.py` → `inspect [--merged]` → `cleanup`；`check` 的 `--assign-ids` 须配 `--draft`，其 `--id-prefix` 也仅可与 `--draft --assign-ids` 一起使用；`--coverage-only` 须同传双格式。`render_cases.py --assign-ids` 仅在本次渲染中分配 ID、不回写临时 IR；需固化回保留中的 IR 时，渲染前先执行 `case_baseline.py assign-ids --baseline "<ir.json>"`。`export` 导出的 `meta.title` 与 `case_ids` 均为派生字段，保留即可：`render_cases.py` 会自动重算 `case_ids`（勿在调默认 `check` 前删 `case_ids`）；修改 `release_date` 或 `requirement_name` 时须同步更新或删除 `meta.title`。
 
 ## 格式索引
 

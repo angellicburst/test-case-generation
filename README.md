@@ -9,8 +9,9 @@
 - 已提供需求材料，需要拆分功能点并生成可执行、可验证、可追溯的测试用例。
 - 需要输出 Markdown 或 Excel（`.xlsx`）格式的用例文件。
 - 同一次需求需要同时输出多种格式（统一写入单一临时 IR，由脚本确定性渲染）。
+- 维护本技能已生成的用例：处理需求变更、落位待确认项回复、同步双格式改稿并执行规范校验；具体流程见 [SKILL.md](SKILL.md)。
 
-不适用于仅做需求评审、测试分析、测试计划或缺陷分析，以及没有需求材料的泛泛测试用例咨询。
+不适用于仅做需求评审、测试分析、测试计划或缺陷分析，以及未提供需求材料与目标用例文件的泛泛测试用例咨询。
 
 ## 输入与输出
 
@@ -77,8 +78,8 @@ test-case-generation/
 从临时 IR 生成两种格式（推荐入口）：
 
 ```bash
-python "{本目录}/scripts/render_cases.py" --baseline "<ir.json>" --markdown "<输出.md>" --excel "<输出.xlsx>"
-python "{本目录}/scripts/render_cases.py" --baseline "<ir.json>" --markdown "<输出.md>" --force
+python "{本目录}/scripts/render_cases.py" --baseline "<ir.json>" --markdown "<输出.md>" --excel "<输出.xlsx>" [--assign-ids [--id-prefix ...]]
+python "{本目录}/scripts/render_cases.py" --baseline "<ir.json>" --markdown "<输出.md>" --force [--assign-ids [--id-prefix ...]]
 ```
 
 渲染成功后先用 `inspect` 抽查，当产物无未解决的 `待确认`、汇报中无待裁决后续变更且抽查无误后，再清理临时 IR（仍有待确认或待裁决项时保留至确认收敛）：
@@ -93,26 +94,26 @@ python "{本目录}/scripts/case_baseline.py" cleanup --baseline "<ir.json>"
 从现有产物导出 IR 以便维护：
 
 ```bash
-python "{本目录}/scripts/case_baseline.py" export --markdown "<文件.md>" --excel "<文件.xlsx>" --output "<ir.json>" --force
+python "{本目录}/scripts/case_baseline.py" export --markdown "<文件.md>" --excel "<文件.xlsx>" [--sheet-name "测试用例"] --output "<ir.json>" --force
 python "{本目录}/scripts/case_baseline.py" check --baseline "<ir.json>" [--require-excel-fields]
-python "{本目录}/scripts/case_baseline.py" check --baseline "<ir.json>" --draft [--assign-ids] [--require-excel-fields]
+python "{本目录}/scripts/case_baseline.py" check --baseline "<ir.json>" --draft [--assign-ids] [--id-prefix ...] [--require-excel-fields]
 ```
 
 `export` 导出的 `meta.title` 与 `case_ids` 均为派生字段，保留即可：`render_cases.py` 会自动重算 `case_ids`（勿在调默认 `check` 前删 `case_ids`）；修改 `release_date` 或 `requirement_name` 时须同步更新或删除 `meta.title`。
 
-默认 `check` 要求已结算终态（含脚本派生的 `case_ids` 与无残留 `待覆盖`），用于核验终态与导出一致性。起草态 IR 可用 `check --draft` 只读预检结算（可省略 `case_ids`、`待覆盖` 自动转正）；`--assign-ids` 仅可与 `--draft` 连用，只打印模拟补号结果，不写回 IR。`--draft` 仅证明 IR 可渲染，不替代默认 `check` 的终态校验。
+默认 `check` 要求已结算终态（含脚本派生的 `case_ids` 与无残留 `待覆盖`），用于核验终态与导出一致性。起草态 IR 可用 `check --draft` 只读预检结算（可省略 `case_ids`、`待覆盖` 自动转正）；`--assign-ids` 仅可与 `--draft` 连用，只打印模拟补号结果，不写回 IR；`--id-prefix` 仅可与 `--draft --assign-ids` 一起使用。`--draft` 仅证明 IR 可渲染，不替代默认 `check` 的终态校验。
 
 抽查现有产物的用例分布、单条用例与追溯条目详情（只读，不改文件）：
 
 ```bash
 python "{本目录}/scripts/case_baseline.py" inspect --markdown "<文件.md>"
-python "{本目录}/scripts/case_baseline.py" inspect --excel "<文件.xlsx>" --ids TC-XXX-001,TC-XXX-002
+python "{本目录}/scripts/case_baseline.py" inspect --excel "<文件.xlsx>" [--sheet-name "测试用例"] --ids TC-XXX-001,TC-XXX-002
 python "{本目录}/scripts/case_baseline.py" inspect --markdown "<文件.md>" --trace-ids TRACE-XXX-001,TRACE-XXX-002
-python "{本目录}/scripts/case_baseline.py" inspect --markdown "<文件.md>" --excel "<文件.xlsx>" --merged --ids TC-XXX-001 --trace-ids TRACE-XXX-001
-python "{本目录}/scripts/case_baseline.py" inspect --markdown "<文件.md>" --excel "<文件.xlsx>" --merged --list
+python "{本目录}/scripts/case_baseline.py" inspect --markdown "<文件.md>" --excel "<文件.xlsx>" [--sheet-name "测试用例"] --merged --ids TC-XXX-001 --trace-ids TRACE-XXX-001
+python "{本目录}/scripts/case_baseline.py" inspect --markdown "<文件.md>" --excel "<文件.xlsx>" [--sheet-name "测试用例"] --merged --list
 ```
 
-`--ids` 明细含前置操作、测试数据、测试步骤、预期结果与后置操作；`--trace-ids` 明细含状态、来源、定位，已覆盖条目附规则与关联用例，待确认条目附未明确项、当前测试假设与确认问题。`--list` 在摘要后、明细前追加 `=== 用例目录 ===`（`ID | 模块 | 类型 | 优先级 | 标题`）与 `=== 追溯目录 ===`（`追溯 ID | 状态 | 关联用例`），一次核对全量 ID↔标题映射；Baseline IR 单源按渲染树序输出，追溯条目缺 `case_ids` 时按用例引用反推。摘要含 `补充说明`（Excel `生成说明` 的补充说明，用于核验删减留痕），待确认条目以单行四元组展示 `来源｜定位 / 未明确 / 假设 / 问题`。
+`--ids` 明细含模块、分组、极性及前置操作、测试数据、测试步骤、预期结果与后置操作；Excel 单源遇到缺少分组或极性时会附提示。`--trace-ids` 明细含状态、来源、定位，已覆盖条目附规则与关联用例，待确认条目附未明确项、当前测试假设与确认问题。`--list` 在摘要后、明细前追加 `=== 用例目录 ===`（`ID | 模块 | 类型 | 优先级 | 标题`）与 `=== 追溯目录 ===`（`追溯 ID | 状态 | 关联用例`），一次核对全量 ID↔标题映射；Baseline IR 单源按渲染树序输出，追溯条目缺 `case_ids` 时按用例引用反推。摘要含 `补充说明`（Excel `生成说明` 的补充说明，用于核验删减留痕），待确认条目以单行四元组展示 `来源｜定位 / 未明确 / 假设 / 问题`。
 
 Markdown 不含覆盖范围、补充说明与设计方法字段：`--markdown` 单源摘要的这两行显示“以 Excel 生成说明为准”，用例明细的设计方法显示“Markdown 不含设计方法（以 Excel 为准）”。Excel 通过 C 列 `[{模块}] {用例标题}` 承载模块，`inspect --excel [--list]` 直接按模块统计并展示模块列。
 
@@ -121,8 +122,8 @@ Markdown 不含覆盖范围、补充说明与设计方法字段：`--markdown` �
 人工改完 Markdown 后补号、同步 Excel（存在缺失设计方法的用例时需提供，如新增用例或首次由 Markdown 生成 Excel）：
 
 ```bash
-python "{本目录}/scripts/sync_artifacts.py" --from-markdown "<文件.md>" --excel "<文件.xlsx>" --assign-ids --default-design-method "等价类划分"
-python "{本目录}/scripts/sync_artifacts.py" --from-markdown "<文件.md>" --renumber
+python "{本目录}/scripts/sync_artifacts.py" --from-markdown "<文件.md>" --excel "<文件.xlsx>" [--sheet-name "测试用例"] --assign-ids [--id-prefix ...] --default-design-method "等价类划分"
+python "{本目录}/scripts/sync_artifacts.py" --from-markdown "<文件.md>" --renumber [--id-prefix ...]
 ```
 
 从临时 IR 补号或重排（写回该 IR）：
@@ -139,7 +140,7 @@ python "{本目录}/scripts/case_baseline.py" renumber --baseline "<ir.json>" [-
 ```bash
 python "{本目录}/scripts/validate_markdown_lists.py" "<文件.md>" [--baseline "<ir.json>"] [--fix]
 python "{本目录}/scripts/validate_excel_cases.py" "<文件.xlsx>" [--sheet-name "测试用例"]
-python "{本目录}/scripts/validate_traceability_bundle.py" --markdown "<文件.md>" --excel "<文件.xlsx>" [--baseline "<ir.json>"] [--coverage-only]
+python "{本目录}/scripts/validate_traceability_bundle.py" --markdown "<文件.md>" --excel "<文件.xlsx>" [--baseline "<ir.json>"] [--sheet-name "测试用例"] [--coverage-only]
 ```
 
 `render_cases.py` 与 `sync_artifacts.py` 都会先渲染到临时文件、全量校验，再备份并原子替换；任一写入失败会回滚并提示文件占用。渲染成功后会以 `提示：` 前缀向 `stderr` 输出非阻断结构警告（如 `post_operations`/`test_data` 仅填 `无`/`暂无`/`N/A` 占位词、模块与分组同名），这些不阻断出稿，按提示留空数组 `[]` 或删除冗余分组即可。`render_cases.py` 检测到输出已存在时默认拒绝覆盖，任务开始前已存在的文件须用户确认后追加 `--force`；同一轮内覆盖本次刚生成的文件无需重复确认。`sync_artifacts.py` 属维护模式，用户提出更新即授权覆盖指定文件。

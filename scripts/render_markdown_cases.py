@@ -19,6 +19,7 @@ from validation_utils import (
     normalize_list_items,
     write_text_atomic,
 )
+from validate_markdown_lists import validate as validate_markdown
 
 COVERED_HEADERS = ("追溯 ID", "来源", "定位", "规则", "关联用例")
 PENDING_HEADERS = ("追溯 ID", "来源", "定位", "未明确项", "当前测试假设", "确认问题")
@@ -171,9 +172,15 @@ def main(argv: list[str] | None = None) -> int:
     for warning in warnings:
         print(f"提示：{warning}", file=sys.stderr)
 
+    rendered = render_markdown(ir)
+    md_errors = validate_markdown(rendered)
+    if md_errors:
+        print("\n".join(md_errors), file=sys.stderr)
+        return 1
+
     try:
         output.parent.mkdir(parents=True, exist_ok=True)
-        write_text_atomic(output, render_markdown(ir))
+        write_text_atomic(output, rendered)
     except (OSError, RuntimeError) as exc:
         print(str(exc), file=sys.stderr)
         return 1

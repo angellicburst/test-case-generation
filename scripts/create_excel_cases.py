@@ -17,14 +17,18 @@ from case_baseline import (
     normalize_baseline,
     prepare_render_ir,
     validate_baseline,
+    validate_sheet_name,
 )
+from validate_excel_cases import validate_excel_file
 from validation_utils import (
+    commit_files_atomic,
     configure_utf8_stdio,
     estimate_row_height as estimate_text_row_height,
     format_excel_multiline,
     is_file_locked_error,
     locked_write_error,
     readonly_write_error,
+    sibling_temp_path,
 )
 
 REQUIREMENTS_FILE = Path(__file__).resolve().parents[1] / "requirements.txt"
@@ -47,7 +51,6 @@ TRACE_HEADERS = ("追溯 ID", "来源", "定位", "规则", "关联用例 ID")
 TRACE_COLUMN_WIDTHS = [20, 28, 28, 64, 28]
 PENDING_HEADERS = ("追溯 ID", "来源", "定位", "未明确项", "当前测试假设", "确认问题")
 PENDING_COLUMN_WIDTHS = [20, 26, 26, 32, 32, 36]
-RESERVED_SHEET_NAMES = ("生成说明", "需求追溯", "待确认项")
 INFO_LABELS = ("需求名称", "上线日期", "用例数量", "覆盖范围", "补充说明")
 
 
@@ -309,8 +312,9 @@ def build_workbook_from_ir(ir: dict[str, Any], sheet_name: str | None = None) ->
     resolved_sheet = (
         str(sheet_name).strip() if sheet_name else ""
     ) or meta["sheet_name"]
-    if resolved_sheet in RESERVED_SHEET_NAMES:
-        raise ValueError(f"工作表名不得使用保留名: {'、'.join(RESERVED_SHEET_NAMES)}。")
+    sheet_errors = validate_sheet_name(resolved_sheet, label="主工作表名")
+    if sheet_errors:
+        raise ValueError("；".join(sheet_errors))
 
     try:
         from openpyxl import Workbook
@@ -350,6 +354,8 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 1
 
+    temp: Path | None = None
+    committed = False
     try:
         raw = load_baseline_raw(args.baseline)
         ir, errors, warnings = prepare_render_ir(
@@ -361,11 +367,30 @@ def main(argv: list[str] | None = None) -> int:
         for warning in warnings:
             print(f"提示：{warning}", file=sys.stderr)
         output_path.parent.mkdir(parents=True, exist_ok=True)
-        workbook = build_workbook_from_ir(ir, sheet_name=args.sheet_name)
-        save_workbook_atomic(workbook, output_path)
-    except (ValueError, OSError, RuntimeError) as exc:
+        resolved_sheet = (
+            str(args.sheet_name).strip() if args.sheet_name else ""
+        ) or ir["meta"]["sheet_name"]
+        workbook = build_workbook_from_ir(ir, sheet_name=resolved_sheet)
+        temp = sibling_temp_path(output_path)
+        save_workbook_atomic(workbook, temp)
+        excel_errors = validate_excel_file(temp, sheet_name=resolved_sheet)
+        if excel_errors:
+            print("\n".join(excel_errors), file=sys.stderr)
+            return 1
+        commit_errors = commit_files_atomic([(output_path, temp)])
+        if commit_errors:
+            print("\n".join(commit_errors), file=sys.stderr)
+            return 1
+        committed = True
+    except Exception as exc:
         print(str(exc), file=sys.stderr)
         return 1
+    finally:
+        if temp is not None and not committed:
+            try:
+                temp.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     print(f"成功生成测试用例工作簿: {output_path}")
     return 0

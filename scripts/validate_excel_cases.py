@@ -11,11 +11,11 @@ from typing import Any
 
 from case_baseline import (
     INFO_LABELS,
-    RESERVED_SHEET_NAMES,
     TITLE_PATTERN,
     V2_HEADERS,
     parse_excel_to_ir,
     validate_baseline,
+    validate_sheet_name,
 )
 from validation_utils import configure_utf8_stdio, is_valid_date_or_placeholder
 
@@ -113,6 +113,13 @@ def validate_info_sheet(workbook: Any, expected_count: int) -> list[str]:
             if "[待确认]" in values[label]:
                 errors.append(f"生成说明字段“{label}”不得包含 [待确认] 标记。")
 
+    if all(len(label_rows[label]) == 1 for label in INFO_LABELS):
+        actual_rows = [label_rows[label][0] for label in INFO_LABELS]
+        if actual_rows != [2, 3, 4, 5, 6]:
+            errors.append(
+                "生成说明第 2–6 行必须依次为 需求名称、上线日期、用例数量、覆盖范围、补充说明。"
+            )
+
     for label in REQUIRED_INFO_LABELS:
         if label in values and not values[label]:
             errors.append(f"生成说明字段“{label}”不能为空。")
@@ -135,6 +142,15 @@ def validate_info_sheet(workbook: Any, expected_count: int) -> list[str]:
         for column in (1, 2):
             if info.cell(row=row, column=column).data_type == "f":
                 errors.append(f"生成说明第 {row} 行包含公式，必须使用纯文本。")
+    for row in range(2, (info.max_row or 0) + 1):
+        label = _cell_text(info.cell(row=row, column=1).value)
+        value = _cell_text(info.cell(row=row, column=2).value)
+        if not label and not value:
+            continue
+        if label not in INFO_LABELS:
+            errors.append(
+                f"生成说明第 {row} 行存在未知字段或多余内容，第 2–6 行只允许固定 5 个说明字段。"
+            )
     for row in range(1, (info.max_row or 0) + 1):
         for column in range(3, (info.max_column or 0) + 1):
             value = info.cell(row=row, column=column).value
@@ -187,6 +203,10 @@ def validate_excel_file(file_path: Path, sheet_name: str = "测试用例") -> li
     if not file_path.is_file():
         return [f"文件不存在: {file_path}"]
 
+    sheet_name_errors = validate_sheet_name(sheet_name, label="主工作表名")
+    if sheet_name_errors:
+        return sheet_name_errors
+
     try:
         from openpyxl import load_workbook
     except ImportError:
@@ -200,50 +220,49 @@ def validate_excel_file(file_path: Path, sheet_name: str = "测试用例") -> li
     except Exception as exc:
         return [f"无法读取 Excel 文件: {exc}"]
 
-    if sheet_name in RESERVED_SHEET_NAMES:
-        return [f"主工作表名不得使用保留名: {sheet_name}。"]
-    if sheet_name not in workbook.sheetnames:
-        return [
-            f"工作簿中缺少名为“{sheet_name}”的工作表，当前包含: {workbook.sheetnames}"
-        ]
+    try:
+        if sheet_name not in workbook.sheetnames:
+            return [
+                f"工作簿中缺少名为“{sheet_name}”的工作表，当前包含: {workbook.sheetnames}"
+            ]
 
-    sheet = workbook[sheet_name]
-    if not _cell_text(sheet["A1"].value):
-        errors.append("主工作表 A1 标题不能为空。")
-    else:
-        errors.extend(_title_errors(workbook, sheet))
-    _sheet_layout_errors(sheet, len(V2_HEADERS), "A1:K1", errors, "主工作表")
+        sheet = workbook[sheet_name]
+        if not _cell_text(sheet["A1"].value):
+            errors.append("主工作表 A1 标题不能为空。")
+        else:
+            errors.extend(_title_errors(workbook, sheet))
+        _sheet_layout_errors(sheet, len(V2_HEADERS), "A1:K1", errors, "主工作表")
 
-    has_pending_sheet = "待确认项" in workbook.sheetnames
-    expected_sheets = {sheet_name, "生成说明", "需求追溯", "待确认项"}
-    if not has_pending_sheet:
-        expected_sheets.discard("待确认项")
-    unexpected = set(workbook.sheetnames) - expected_sheets
-    if unexpected:
-        errors.append(f"工作簿包含多余的工作表: {'、'.join(sorted(unexpected))}。")
+        has_pending_sheet = "待确认项" in workbook.sheetnames
+        expected_sheets = {sheet_name, "生成说明", "需求追溯", "待确认项"}
+        if not has_pending_sheet:
+            expected_sheets.discard("待确认项")
+        unexpected = set(workbook.sheetnames) - expected_sheets
+        if unexpected:
+            errors.append(f"工作簿包含多余的工作表: {'、'.join(sorted(unexpected))}。")
 
-    if "需求追溯" in workbook.sheetnames:
-        traceability_sheet = workbook["需求追溯"]
-        if _cell_text(traceability_sheet["A1"].value) != "需求追溯表":
-            errors.append("“需求追溯”工作表 A1 标题必须为“需求追溯表”。")
-        _sheet_layout_errors(
-            traceability_sheet, 5, "A1:E1", errors, "“需求追溯”工作表"
-        )
-        if _last_data_row(traceability_sheet, 5) < 3:
-            errors.append("“需求追溯”工作表至少需要 1 行有效数据。")
-    if has_pending_sheet:
-        pending_sheet = workbook["待确认项"]
-        if _cell_text(pending_sheet["A1"].value) != "待确认项清单":
-            errors.append("“待确认项”工作表 A1 标题必须为“待确认项清单”。")
-        _sheet_layout_errors(pending_sheet, 6, "A1:F1", errors, "“待确认项”工作表")
-        if _last_data_row(pending_sheet, 6) < 3:
-            errors.append("“待确认项”工作表至少需要 1 行有效数据，禁止空壳工作表。")
+        if "需求追溯" in workbook.sheetnames:
+            traceability_sheet = workbook["需求追溯"]
+            if _cell_text(traceability_sheet["A1"].value) != "需求追溯表":
+                errors.append("“需求追溯”工作表 A1 标题必须为“需求追溯表”。")
+            _sheet_layout_errors(
+                traceability_sheet, 5, "A1:E1", errors, "“需求追溯”工作表"
+            )
+            if _last_data_row(traceability_sheet, 5) < 3:
+                errors.append("“需求追溯”工作表至少需要 1 行有效数据。")
+        if has_pending_sheet:
+            pending_sheet = workbook["待确认项"]
+            if _cell_text(pending_sheet["A1"].value) != "待确认项清单":
+                errors.append("“待确认项”工作表 A1 标题必须为“待确认项清单”。")
+            _sheet_layout_errors(pending_sheet, 6, "A1:F1", errors, "“待确认项”工作表")
+            if _last_data_row(pending_sheet, 6) < 3:
+                errors.append("“待确认项”工作表至少需要 1 行有效数据，禁止空壳工作表。")
 
-    errors.extend(validate_info_sheet(workbook, _count_case_rows(sheet)))
+        errors.extend(validate_info_sheet(workbook, _count_case_rows(sheet)))
+    finally:
+        workbook.close()
 
-    ir, parse_errors, _warnings = parse_excel_to_ir(
-        file_path, sheet_name=sheet_name
-    )
+    ir, parse_errors, _warnings = parse_excel_to_ir(file_path, sheet_name=sheet_name)
     errors.extend(parse_errors)
     if ir:
         errors.extend(
