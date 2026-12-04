@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 from unittest import mock
 
@@ -21,6 +22,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import case_baseline  # noqa: E402
+import validate_xmind_cases  # noqa: E402
 from case_baseline import (  # noqa: E402
     PENDING_HEADERS,
     _merge_duplicate_entries,
@@ -39,8 +41,11 @@ from case_baseline import (  # noqa: E402
 from create_excel_cases import build_workbook_from_ir, save_workbook_atomic  # noqa: E402
 from render_cases import build_render_ir, main as render_cases_main  # noqa: E402
 from render_markdown_cases import main as render_markdown_main  # noqa: E402
+import render_xmind_cases  # noqa: E402
+from render_xmind_cases import build_xmind_bytes, build_xmind_files  # noqa: E402
 from render_markdown_cases import render_markdown  # noqa: E402
 from sync_artifacts import main as sync_artifacts_main  # noqa: E402
+import sync_artifacts  # noqa: E402
 from sync_artifacts import prepare_sync_ir  # noqa: E402
 import create_excel_cases  # noqa: E402
 import render_markdown_cases  # noqa: E402
@@ -56,9 +61,11 @@ from validate_excel_cases import validate_excel_file  # noqa: E402
 from validate_markdown_lists import fix, validate  # noqa: E402
 from validate_markdown_lists import main as validate_markdown_main  # noqa: E402
 import validation_utils  # noqa: E402
+import validate_traceability_bundle  # noqa: E402
 from validate_traceability_bundle import main as validate_bundle_main  # noqa: E402
 from validate_traceability_bundle import validate_bundle  # noqa: E402
 from validation_utils import (  # noqa: E402
+    ALLOWED_CASE_TYPES,
     FileLockedError,
     _check_targets_writable,
     commit_files_atomic,
@@ -817,6 +824,7 @@ class MarkdownV2Tests(unittest.TestCase):
             baseline = directory_path / "ir.json"
             markdown = directory_path / "cases.md"
             excel = directory_path / "cases.xlsx"
+            xmind = directory_path / "cases.xmind"
             baseline.write_text(json.dumps(valid_ir(), ensure_ascii=False), encoding="utf-8")
             self.assertEqual(
                 render_cases_main(
@@ -1980,6 +1988,7 @@ class RoundTripAndSyncTests(unittest.TestCase):
             markdown_path=assets / "md-test-case-template.md",
             excel_path=assets / "excel-test-case-template.xlsx",
             baseline_path=assets / "example-cases-baseline.json",
+            xmind_path=assets / "xmind-test-case-template.xmind",
         )
         self.assertEqual(errors, [])
 
@@ -2096,7 +2105,7 @@ class RoundTripAndSyncTests(unittest.TestCase):
 
 
     def test_bundle_requires_a_file(self):
-        self.assertEqual(validate_bundle(), ["必须提供 Markdown 或 Excel 至少一个文件。"])
+        self.assertEqual(validate_bundle(), ["必须提供 Markdown、Excel 或 XMind 至少一个文件。"])
 
 
 class CaseBaselineTests(unittest.TestCase):
@@ -2333,6 +2342,7 @@ class CaseBaselineTests(unittest.TestCase):
             directory_path = Path(directory)
             markdown = directory_path / "cases.md"
             excel = directory_path / "cases.xlsx"
+            xmind = directory_path / "cases.xmind"
             ir = normalize_baseline(valid_ir())
             markdown.write_text(render_markdown(ir), encoding="utf-8")
             save_workbook_atomic(build_workbook_from_ir(valid_ir()), excel)
@@ -2786,6 +2796,20 @@ class CaseBaselineTests(unittest.TestCase):
                 create_excel_cases, "save_workbook_atomic", side_effect=locked
             ):
                 self.assertEqual(create_excel_cases.main(argv[1:]), 1)
+
+    def test_merge_artifacts_requires_input_and_valid_primary(self):
+        merged, errors, warnings = merge_artifacts_to_ir()
+        self.assertEqual(merged, {})
+        self.assertEqual(
+            errors, ["必须提供 Markdown、Excel 或 XMind 至少一个输入文件。"]
+        )
+        self.assertEqual(warnings, [])
+
+        merged, errors, _warnings = merge_artifacts_to_ir(
+            md_path=Path("dummy.md"), primary="docx"
+        )
+        self.assertEqual(merged, {})
+        self.assertEqual(errors, ["primary 只能为 markdown、excel 或 xmind。"])
 
 
 def bracketed_ir() -> dict:
@@ -4031,6 +4055,7 @@ class ExampleAssetTests(unittest.TestCase):
             )
             markdown = directory_path / "cases.md"
             excel = directory_path / "cases.xlsx"
+            xmind = directory_path / "cases.xmind"
             self.assertEqual(
                 render_cases_main(
                     [
@@ -4040,6 +4065,8 @@ class ExampleAssetTests(unittest.TestCase):
                         str(markdown),
                         "--excel",
                         str(excel),
+                        "--xmind",
+                        str(xmind),
                     ]
                 ),
                 0,
@@ -4050,9 +4077,31 @@ class ExampleAssetTests(unittest.TestCase):
                 ["测试用例", "生成说明", "需求追溯", "待确认项"],
             )
             self.assertEqual(
-                validate_bundle(markdown_path=markdown, excel_path=excel), []
+                validate_bundle(markdown_path=markdown, excel_path=excel, xmind_path=xmind), []
             )
+            template_xmind = ROOT / "assets" / "xmind-test-case-template.xmind"
+            self.assertEqual(hashlib.sha256(xmind.read_bytes()).digest(), hashlib.sha256(template_xmind.read_bytes()).digest())
+            self.assertEqual(validate_xmind_cases.validate_xmind_file(template_xmind), [])
         self.assertEqual(sample.read_bytes(), before)
+
+    def test_xmind_only_render_runs_without_openpyxl_importable(self):
+        sample = ROOT / "assets" / "example-cases-baseline.json"
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "cases.xmind"
+            code = (
+                f"import runpy,sys; sys.path.insert(0,{str(ROOT / 'scripts')!r}); sys.modules['openpyxl']=None; "
+                "sys.argv=['render_cases.py','--baseline',sys.argv[1],"
+                "'--xmind',sys.argv[2]]; "
+                f"runpy.run_path({str(ROOT / 'scripts' / 'render_cases.py')!r}, run_name='__main__')"
+            )
+            result = subprocess.run(
+                [sys.executable, "-c", code, str(sample), str(output)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(output.is_file())
 
 
 class WritePreflightTests(unittest.TestCase):
@@ -4418,7 +4467,7 @@ class InspectSummaryTests(unittest.TestCase):
 
     def test_requires_at_least_one_source(self):
         self.assertEqual(
-            inspect_artifacts(), ([], ["必须提供 --markdown、--excel 或 --baseline 至少一个。"])
+            inspect_artifacts(), ([], ["必须提供 --markdown、--excel、--xmind 或 --baseline 至少一个。"])
         )
 
     def _id_line_for(self, count: int) -> str:
@@ -6459,6 +6508,1471 @@ class TreeHierarchyV3Tests(unittest.TestCase):
             ),
             [],
         )
+
+
+class XMindPhaseOneTests(unittest.TestCase):
+    """Phase-1 controlled requirements: AUD-21, AUD-23 and REV-03."""
+
+    @staticmethod
+    def _write_zip(path: Path, entries: dict[str, bytes]) -> None:
+        with zipfile.ZipFile(path, "w") as archive:
+            for name, data in entries.items():
+                archive.writestr(name, data)
+
+    def test_rev03_root_notes_state_machine_keeps_blank_lines(self):
+        notes = {
+            "plain": {
+                "content": "【覆盖范围】\n第一段\n\n第二段\n\n\n【补充说明】\n\n补充一\n\n补充二\n"
+            }
+        }
+        self.assertEqual(
+            case_baseline._parse_xmind_root_notes({"notes": notes}, []),
+            ("第一段\n\n第二段", "补充一\n\n补充二"),
+        )
+
+    def test_rev03_multiline_notes_round_trip_through_render(self):
+        ir = valid_ir()
+        ir["meta"]["coverage"] = "第一段\n\n第二段（中间有空行）"
+        ir["meta"]["notes"] = "补充一\n\n补充二"
+        sheets = json.loads(build_xmind_files(ir)["content.json"])
+        content = sheets[0]["rootTopic"]["notes"]["plain"]["content"]
+        self.assertIn("【覆盖范围】\n第一段\n\n第二段（中间有空行）", content)
+        self.assertIn("【补充说明】\n补充一\n\n补充二", content)
+
+        parsed, errors, _warnings, _titles = case_baseline._parse_xmind_from_content(
+            sheets
+        )
+        self.assertEqual(errors, [])
+        self.assertEqual(parsed["meta"]["coverage"], ir["meta"]["coverage"])
+        self.assertEqual(parsed["meta"]["notes"], ir["meta"]["notes"])
+
+    def test_rev03_single_section_notes_round_trip(self):
+        for coverage, notes in (("仅覆盖范围", ""), ("", "仅补充说明")):
+            with self.subTest(coverage=coverage, notes=notes):
+                ir = valid_ir()
+                ir["meta"]["coverage"] = coverage
+                ir["meta"]["notes"] = notes
+                sheets = json.loads(build_xmind_files(ir)["content.json"])
+                parsed, errors, _warnings, _titles = (
+                    case_baseline._parse_xmind_from_content(sheets)
+                )
+                self.assertEqual(errors, [])
+                self.assertEqual(parsed["meta"]["coverage"], coverage)
+                self.assertEqual(parsed["meta"]["notes"], notes)
+
+    def test_aud21_archive_failure_short_circuits_parsing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            bad = Path(directory) / "bad.xmind"
+            bad.write_bytes(b"not a zip archive")
+            with mock.patch.object(
+                validate_xmind_cases, "_parse_xmind_from_content"
+            ) as parser, mock.patch.object(
+                validate_xmind_cases, "describe_ir_differences"
+            ) as differ:
+                ir, errors = validate_xmind_cases.validate_xmind_file_with_ir(
+                    bad, baseline=valid_ir()
+                )
+        self.assertEqual(ir, {})
+        self.assertTrue(any("无法读取 XMind 文件" in error for error in errors), errors)
+        parser.assert_not_called()
+        differ.assert_not_called()
+
+    def test_aud21_incomplete_structure_short_circuits_parsing(self):
+        valid_files = build_xmind_files(valid_ir())
+        variants = {
+            "坏 JSON": {**valid_files, "content.json": b"{not json"},
+            "缺少 manifest": {
+                name: data
+                for name, data in valid_files.items()
+                if name != "manifest.json"
+            },
+            "metadata 根类型错误": {**valid_files, "metadata.json": b"[]"},
+        }
+        for label, entries in variants.items():
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "case.xmind"
+                self._write_zip(path, entries)
+                with mock.patch.object(
+                    validate_xmind_cases, "_parse_xmind_from_content"
+                ) as parser, mock.patch.object(
+                    validate_xmind_cases, "describe_ir_differences"
+                ) as differ:
+                    ir, errors = validate_xmind_cases.validate_xmind_file_with_ir(
+                        path, baseline=valid_ir()
+                    )
+                self.assertEqual(ir, {})
+                self.assertTrue(errors)
+                parser.assert_not_called()
+                differ.assert_not_called()
+
+    def test_aud21_cli_invalid_baseline_returns_1(self):
+        with tempfile.TemporaryDirectory() as directory:
+            xmind = Path(directory) / "case.xmind"
+            xmind.write_bytes(build_xmind_bytes(valid_ir()))
+            bad_baseline = Path(directory) / "bad.json"
+            bad_baseline.write_text("{not json", encoding="utf-8")
+            stderr = io.StringIO()
+            with redirect_stderr(stderr), redirect_stdout(io.StringIO()):
+                code = validate_xmind_cases.main(
+                    [str(xmind), "--baseline", str(bad_baseline)]
+                )
+        self.assertEqual(code, 1)
+        self.assertIn("IR 文件 JSON 格式错误", stderr.getvalue())
+
+    def test_aud23_list_items_use_shared_normalizer_across_formats(self):
+        ir = valid_ir()
+        ir["cases"][0]["steps"] = ["2. 打开页面", "3. 提交表单"]
+        prepared, errors, _warnings = prepare_render_ir(ir)
+        self.assertEqual(errors, [])
+        expected = ["打开页面", "提交表单"]
+        self.assertEqual(prepared["cases"][0]["steps"], expected)
+
+        xmind_sheets = json.loads(build_xmind_files(prepared)["content.json"])
+        case_topic = xmind_sheets[0]["rootTopic"]["children"]["attached"][0][
+            "children"
+        ]["attached"][0]
+        field_titles = {
+            field["title"]: [
+                item["title"] for item in field["children"]["attached"]
+            ]
+            for field in case_topic["children"]["attached"]
+        }
+        self.assertEqual(field_titles["测试步骤"], ["1. 打开页面", "2. 提交表单"])
+
+        markdown_ir, markdown_errors, _ = case_baseline.parse_markdown_text(
+            render_markdown(prepared)
+        )
+        self.assertEqual(markdown_errors, [])
+        xmind_ir, xmind_errors, _w, _t = case_baseline._parse_xmind_from_content(
+            xmind_sheets
+        )
+        self.assertEqual(xmind_errors, [])
+        with tempfile.TemporaryDirectory() as directory:
+            excel_path = Path(directory) / "cases.xlsx"
+            save_workbook_atomic(build_workbook_from_ir(prepared), excel_path)
+            excel_ir, excel_errors, _ = parse_excel_to_ir(excel_path)
+        self.assertEqual(excel_errors, [])
+        for label, parsed in (
+            ("Markdown", markdown_ir),
+            ("Excel", excel_ir),
+            ("XMind", xmind_ir),
+        ):
+            with self.subTest(format=label):
+                self.assertEqual(parsed["cases"][0]["steps"], expected)
+
+
+
+class XMindAuditFixTests(unittest.TestCase):
+    """Regression tests for the phase-1 audit findings (M1/m1/m2/n1-n3)."""
+
+    @staticmethod
+    def _pack(entries: dict[str, bytes], compression: int = zipfile.ZIP_STORED) -> bytes:
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w", compression) as archive:
+            for name, data in entries.items():
+                archive.writestr(name, data)
+        return buffer.getvalue()
+
+    def _validate_bytes(self, data: bytes, baseline=None):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "case.xmind"
+            path.write_bytes(data)
+            return validate_xmind_cases.validate_xmind_file_with_ir(
+                path, baseline=baseline
+            )
+
+    def _read_bytes(self, data: bytes):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "case.xmind"
+            path.write_bytes(data)
+            return case_baseline.read_xmind_archive_safe(path)
+
+    def test_corrupt_deflate_stream_returns_chinese_error_without_traceback(self):
+        files = build_xmind_files(valid_ir())
+        data = bytearray(self._pack(files, zipfile.ZIP_DEFLATED))
+        index = data.find(b"content.json") + len("content.json") + 5
+        data[index] ^= 0xFF
+
+        ir, errors = self._validate_bytes(bytes(data))
+        self.assertEqual(ir, {})
+        self.assertEqual(len(errors), 1)
+        self.assertIn("无法读取 XMind 文件", errors[0])
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "corrupt.xmind"
+            path.write_bytes(bytes(data))
+            stderr = io.StringIO()
+            with redirect_stderr(stderr), redirect_stdout(io.StringIO()):
+                code = validate_xmind_cases.main([str(path)])
+        self.assertEqual(code, 1)
+        self.assertNotIn("Traceback", stderr.getvalue())
+        self.assertIn("无法读取 XMind 文件", stderr.getvalue())
+
+    def test_corrupt_stored_stream_bad_crc_returns_chinese_error(self):
+        files = build_xmind_files(valid_ir())
+        data = bytearray(self._pack(files))
+        index = data.find(b"content.json") + len("content.json") + 2
+        data[index] ^= 0xFF
+        entries, errors = self._read_bytes(bytes(data))
+        self.assertEqual(entries, {})
+        self.assertTrue(errors)
+        self.assertIn("无法读取 XMind 文件", errors[0])
+
+
+    def test_deeply_nested_json_returns_chinese_error(self):
+        files = build_xmind_files(valid_ir())
+        deep = b"[" * 3000 + b"]" * 3000
+        ir, errors = self._validate_bytes(
+            self._pack({**files, "content.json": deep})
+        )
+        self.assertEqual(ir, {})
+        self.assertTrue(any("嵌套层级过深" in error for error in errors), errors)
+
+    def test_baseline_compares_coverage_and_notes(self):
+        ir = valid_ir()
+        ir["meta"]["coverage"] = "多行覆盖\n\n第二段"
+        ir["meta"]["notes"] = "说明一\n\n说明二"
+        files = build_xmind_files(ir)
+        _parsed, errors = self._validate_bytes(self._pack(files), baseline=ir)
+        self.assertEqual(errors, [])
+
+        content = json.loads(files["content.json"])
+        content[0]["rootTopic"]["notes"]["plain"]["content"] = (
+            "【覆盖范围】\n多行覆盖\n\n第二段\n\n【补充说明】\n被篡改的说明"
+        )
+        _parsed, errors = self._validate_bytes(
+            self._pack(
+                {
+                    **files,
+                    "content.json": json.dumps(
+                        content, ensure_ascii=False
+                    ).encode("utf-8"),
+                }
+            ),
+            baseline=ir,
+        )
+        self.assertTrue(
+            any("根备注补充说明不一致" in error for error in errors), errors
+        )
+
+    def test_same_line_section_header_is_rejected(self):
+        files = build_xmind_files(valid_ir())
+        content = json.loads(files["content.json"])
+        content[0]["rootTopic"]["notes"]["plain"]["content"] = (
+            "【覆盖范围】同行正文\n第二行"
+        )
+        _parsed, errors = self._validate_bytes(
+            self._pack(
+                {
+                    **files,
+                    "content.json": json.dumps(content, ensure_ascii=False).encode(
+                        "utf-8"
+                    ),
+                }
+            )
+        )
+        self.assertTrue(any("必须独占一行" in error for error in errors), errors)
+
+    def test_archive_rejects_path_traversal(self):
+        files = build_xmind_files(valid_ir())
+        entries, errors = self._read_bytes(
+            self._pack({**files, "../evil.txt": b"x"})
+        )
+        self.assertEqual(entries, {})
+        self.assertIn("非法归档路径", errors[0])
+
+    def test_archive_rejects_duplicate_entries(self):
+        files = build_xmind_files(valid_ir())
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as archive:
+            for name, data in files.items():
+                archive.writestr(name, data)
+            archive.writestr("content.json", b"{}")
+        entries, errors = self._read_bytes(buffer.getvalue())
+        self.assertEqual(entries, {})
+        self.assertIn("重复条目", errors[0])
+
+    def test_archive_rejects_encrypted_entries(self):
+        files = build_xmind_files(valid_ir())
+        data = bytearray(self._pack(files))
+        local = data.find(b"PK\x03\x04")
+        central = data.find(b"PK\x01\x02")
+        data[local + 6] |= 0x01
+        data[central + 8] |= 0x01
+        entries, errors = self._read_bytes(bytes(data))
+        self.assertEqual(entries, {})
+        self.assertIn("加密条目", errors[0])
+
+    def test_archive_rejects_compression_bomb(self):
+        files = build_xmind_files(valid_ir())
+        bomb = {**files, "content.json": b"\x00" * (3 * 1024 * 1024)}
+        entries, errors = self._read_bytes(
+            self._pack(bomb, zipfile.ZIP_DEFLATED)
+        )
+        self.assertEqual(entries, {})
+        self.assertIn("压缩比", errors[0])
+
+    def test_aud22_legal_large_and_small_high_ratio_fixtures(self):
+        ir = valid_ir()
+        ir["meta"]["notes"] = __import__("base64").b64encode(os.urandom(2 * 1024 * 1024)).decode("ascii")
+        legal = self._pack(build_xmind_files(ir), zipfile.ZIP_DEFLATED)
+        with zipfile.ZipFile(io.BytesIO(legal)) as archive:
+            info = archive.getinfo("content.json")
+            expanded_size = len(archive.read(info))
+            ratio = expanded_size / info.compress_size
+        self.assertGreater(expanded_size, 2 * 1024 * 1024)
+        self.assertLessEqual(ratio, 200)
+        entries, errors = self._read_bytes(legal)
+        self.assertTrue(entries)
+        self.assertEqual(errors, [])
+        _ir, validation_errors = self._validate_bytes(legal)
+        self.assertEqual(validation_errors, [])
+
+        small = self._pack(
+            {**build_xmind_files(valid_ir()), "small.bin": b"0" * (1024 * 1024)},
+            zipfile.ZIP_DEFLATED,
+        )
+        with zipfile.ZipFile(io.BytesIO(small)) as archive:
+            info = archive.getinfo("small.bin")
+            self.assertLess(info.file_size, 2 * 1024 * 1024)
+            self.assertGreater(info.file_size / info.compress_size, 200)
+        entries, errors = self._read_bytes(small)
+        self.assertTrue(entries)
+        self.assertEqual(errors, [])
+
+    def test_aud22_large_high_ratio_fixture_is_rejected(self):
+        bomb = {**build_xmind_files(valid_ir()), "bomb.bin": b"0" * (3 * 1024 * 1024)}
+        packed = self._pack(bomb, zipfile.ZIP_DEFLATED)
+        with zipfile.ZipFile(io.BytesIO(packed)) as archive:
+            info = archive.getinfo("bomb.bin")
+            self.assertGreater(info.file_size, 2 * 1024 * 1024)
+            self.assertGreater(info.file_size / info.compress_size, 200)
+        entries, errors = self._read_bytes(packed)
+        self.assertEqual(entries, {})
+        self.assertTrue(errors)
+        self.assertIn("压缩比", errors[0])
+
+    def test_aud33_recursion_error_and_lzma_error_are_handled(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "case.xmind"
+            path.write_bytes(self._pack(build_xmind_files(valid_ir())))
+            with mock.patch.object(case_baseline.json, "loads", side_effect=RecursionError("deep")):
+                ir, errors = validate_xmind_cases.validate_xmind_file_with_ir(path)
+            self.assertEqual(ir, {})
+            self.assertTrue(errors)
+            self.assertFalse(any("Traceback" in error for error in errors))
+
+            if case_baseline._lzma is None:
+                self.skipTest("lzma unavailable")
+            with mock.patch.object(
+                case_baseline.zipfile.ZipExtFile,
+                "read",
+                side_effect=case_baseline._lzma.LZMAError("bad stream"),
+            ):
+                entries, errors = case_baseline.read_xmind_archive_safe(path)
+            self.assertEqual(entries, {})
+            self.assertTrue(errors)
+
+    def test_archive_rejects_too_many_entries(self):
+        files = build_xmind_files(valid_ir())
+        many = dict(files)
+        for index in range(70):
+            many[f"extra-{index}.txt"] = b"x"
+        entries, errors = self._read_bytes(self._pack(many))
+        self.assertEqual(entries, {})
+        self.assertIn("条目数", errors[0])
+
+    def test_module_labels_are_rejected(self):
+        files = build_xmind_files(valid_ir())
+        content = json.loads(files["content.json"])
+        content[0]["rootTopic"]["children"]["attached"][0]["labels"] = ["非法"]
+        _parsed, errors = self._validate_bytes(
+            self._pack(
+                {
+                    **files,
+                    "content.json": json.dumps(content, ensure_ascii=False).encode(
+                        "utf-8"
+                    ),
+                }
+            )
+        )
+        self.assertTrue(
+            any("模块" in error and "labels" in error for error in errors), errors
+        )
+
+    def test_metadata_and_manifest_extra_top_level_keys_are_rejected(self):
+        files = build_xmind_files(valid_ir())
+        for name, label in (("metadata.json", "metadata.json"), ("manifest.json", "manifest.json")):
+            with self.subTest(name=name):
+                payload = json.loads(files[name])
+                payload["extra"] = {}
+                _parsed, errors = self._validate_bytes(
+                    self._pack(
+                        {
+                            **files,
+                            name: json.dumps(
+                                payload, ensure_ascii=False
+                            ).encode("utf-8"),
+                        }
+                    )
+                )
+                self.assertTrue(
+                    any(label in error and "多余键" in error for error in errors),
+                    errors,
+                )
+
+class XMindOrchestrationAndSyncTests(unittest.TestCase):
+    def test_render_cases_supports_all_seven_output_combinations(self):
+        combinations = (
+            ("--markdown",), ("--excel",), ("--xmind",),
+            ("--markdown", "--excel"), ("--markdown", "--xmind"),
+            ("--excel", "--xmind"), ("--markdown", "--excel", "--xmind"),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            baseline = root / "baseline.json"
+            baseline.write_text(json.dumps(valid_ir(), ensure_ascii=False), encoding="utf-8")
+            for index, formats in enumerate(combinations, start=1):
+                with self.subTest(formats=formats):
+                    argv = ["--baseline", str(baseline)]
+                    paths = {}
+                    for fmt in formats:
+                        ext = {"--markdown": "md", "--excel": "xlsx", "--xmind": "xmind"}[fmt]
+                        path = root / f"case-{index}.{ext}"
+                        paths[fmt] = path
+                        argv.extend([fmt, str(path)])
+                    self.assertEqual(render_cases_main(argv), 0)
+                    self.assertTrue(all(path.is_file() for path in paths.values()))
+                    self.assertEqual(
+                        validate_bundle(
+                            markdown_path=paths.get("--markdown"),
+                            excel_path=paths.get("--excel"),
+                            xmind_path=paths.get("--xmind"),
+                        ),
+                        [],
+                    )
+
+    def test_export_inspect_and_sync_xmind(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            baseline = root / "baseline.json"
+            baseline.write_text(json.dumps(valid_ir(), ensure_ascii=False), encoding="utf-8")
+            md, xm = root / "case.md", root / "case.xmind"
+            self.assertEqual(render_cases_main(["--baseline", str(baseline), "--markdown", str(md), "--xmind", str(xm)]), 0)
+            exported, errors, _warnings = merge_artifacts_to_ir(xmind_path=xm)
+            self.assertEqual(errors, [])
+            self.assertEqual(len(exported["cases"]), 1)
+            lines, errors = inspect_artifacts(xmind_path=xm, merged=True, list_catalog=True)
+            self.assertEqual(errors, [])
+            self.assertIn("画布：测试用例、需求追溯", "\n".join(lines))
+            self.assertEqual(
+                sync_artifacts.main(["--from-markdown", str(md), "--xmind", str(xm)]),
+                0,
+            )
+
+
+class XMindStageThreeCoverageTests(unittest.TestCase):
+    """AUD-34-1: phase-3 coverage gaps for determinism, guards and traceability."""
+
+    @staticmethod
+    def _pack(entries: dict[str, bytes]) -> bytes:
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as archive:
+            for name, data in entries.items():
+                archive.writestr(name, data)
+        return buffer.getvalue()
+
+    @classmethod
+    def _attached(cls, topic: dict) -> list[dict]:
+        children = topic.get("children")
+        if not isinstance(children, dict):
+            return []
+        attached = children.get("attached")
+        return list(attached) if isinstance(attached, list) else []
+
+    @classmethod
+    def _find(cls, topic: dict, title: str) -> dict | None:
+        if isinstance(topic, dict) and topic.get("title") == title:
+            return topic
+        if not isinstance(topic, dict):
+            return None
+        for child in cls._attached(topic):
+            found = cls._find(child, title)
+            if found is not None:
+                return found
+        return None
+
+    @classmethod
+    def _collect_ids(cls, sheets: list) -> list[str]:
+        ids: list[str] = []
+
+        def walk(topic: dict) -> None:
+            ids.append(topic.get("id"))
+            for child in cls._attached(topic):
+                walk(child)
+
+        for sheet in sheets:
+            ids.append(sheet.get("id"))
+            walk(sheet.get("rootTopic") or {})
+        return ids
+
+    def _validate_entries(
+        self,
+        entries: dict[str, bytes],
+        baseline: dict | None = None,
+        sheet_name: str = "测试用例",
+    ) -> tuple[dict, list[str]]:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "case.xmind"
+            path.write_bytes(self._pack(entries))
+            return validate_xmind_cases.validate_xmind_file_with_ir(
+                path, sheet_name=sheet_name, baseline=baseline
+            )
+
+    def _validate_mutated(
+        self,
+        mutate,
+        ir: dict | None = None,
+        baseline: dict | None = None,
+        sheet_name: str = "测试用例",
+    ) -> tuple[dict, list[str]]:
+        files = build_xmind_files(ir or valid_ir(), sheet_name=sheet_name)
+        content = json.loads(files["content.json"])
+        mutate(content)
+        mutated = {
+            **files,
+            "content.json": json.dumps(content, ensure_ascii=False).encode("utf-8"),
+        }
+        return self._validate_entries(
+            mutated, baseline=baseline, sheet_name=sheet_name
+        )
+
+    @staticmethod
+    def _case_topic(content: list) -> dict:
+        module = XMindStageThreeCoverageTests._attached(content[0]["rootTopic"])[0]
+        return XMindStageThreeCoverageTests._attached(module)[0]
+
+    @staticmethod
+    def _grouped_ir() -> dict:
+        ir = valid_ir()
+        ir["cases"][0]["group"] = "校验规则"
+        return ir
+
+    def _interleaved_ir(self) -> dict:
+        ir = valid_ir()
+        case = ir["cases"][0]
+        case.update({"id": "TC-ZC-001", "title": "交错追溯用例"})
+        case["traceability_refs"] = ["TRACE-C1", "TRACE-C2"]
+        ir["traceability"] = [
+            {
+                "id": "TRACE-C1",
+                "source": "需求.md",
+                "location": "1.1",
+                "rule": "规则一",
+                "status": "已覆盖",
+                "case_ids": ["TC-ZC-001"],
+            },
+            {
+                "id": "TRACE-P1",
+                "source": "需求.md",
+                "location": "1.2",
+                "status": "待确认",
+                "issue": "未明确一",
+                "assumption": "假设一",
+                "question": "问题一",
+            },
+            {
+                "id": "TRACE-C2",
+                "source": "需求.md",
+                "location": "1.3",
+                "rule": "规则二",
+                "status": "已覆盖",
+                "case_ids": ["TC-ZC-001"],
+            },
+            {
+                "id": "TRACE-P2",
+                "source": "需求.md",
+                "location": "1.4",
+                "status": "待确认",
+                "issue": "未明确二",
+                "assumption": "假设二",
+                "question": "问题二",
+            },
+        ]
+        return ir
+
+    # 1. 确定性 ---------------------------------------------------------
+    def test_determinism_build_and_cli_sha256(self):
+        ir = valid_ir_two_cases()
+        first = build_xmind_bytes(ir)
+        second = build_xmind_bytes(deepcopy(ir))
+        self.assertEqual(first, second)
+        first_sha = hashlib.sha256(first).hexdigest()
+        self.assertEqual(first_sha, hashlib.sha256(second).hexdigest())
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            baseline = root / "ir.json"
+            baseline.write_text(
+                json.dumps(ir, ensure_ascii=False), encoding="utf-8"
+            )
+            first_path = root / "first.xmind"
+            second_path = root / "second.xmind"
+            self.assertEqual(
+                render_xmind_cases.main(
+                    ["--baseline", str(baseline), "--output", str(first_path)]
+                ),
+                0,
+            )
+            self.assertEqual(
+                render_xmind_cases.main(
+                    ["--baseline", str(baseline), "--output", str(second_path)]
+                ),
+                0,
+            )
+            self.assertEqual(first_path.read_bytes(), second_path.read_bytes())
+            self.assertEqual(
+                hashlib.sha256(first_path.read_bytes()).hexdigest(), first_sha
+            )
+
+    def test_zip_entries_are_stored_with_fixed_timestamp(self):
+        data = build_xmind_bytes(valid_ir())
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            infos = archive.infolist()
+            self.assertEqual(
+                [info.filename for info in infos],
+                ["content.json", "metadata.json", "manifest.json"],
+            )
+            for info in infos:
+                self.assertEqual(info.compress_type, zipfile.ZIP_STORED)
+                self.assertEqual(info.date_time, (1980, 1, 1, 0, 0, 0))
+
+    def test_metadata_only_creator_and_active_sheet(self):
+        files = build_xmind_files(valid_ir())
+        metadata = json.loads(files["metadata.json"])
+        content = json.loads(files["content.json"])
+        self.assertEqual(set(metadata), {"creator", "activeSheetId"})
+        self.assertEqual(set(metadata["creator"]), {"name", "version"})
+        self.assertTrue(metadata["creator"]["name"])
+        self.assertTrue(metadata["creator"]["version"])
+        self.assertEqual(metadata["activeSheetId"], content[0]["id"])
+
+    # 2. AUD-03 防碰撞 ---------------------------------------------------
+    def test_aud03_colon_paths_render_and_ids_are_unique(self):
+        ir = valid_ir()
+        base = ir["cases"][0]
+        cases = []
+        for index, suffix in enumerate(("一", "二", "三"), start=1):
+            case = deepcopy(base)
+            case.update(
+                {
+                    "id": f"TC-ZF:FK-00{index}",
+                    "module": "支付:风控",
+                    "group": "校验:规则",
+                    "title": f"冒号路径用例{suffix}",
+                }
+            )
+            cases.append(case)
+        ir["cases"] = cases
+        ir["traceability"][0]["case_ids"] = [case["id"] for case in cases]
+
+        files = build_xmind_files(ir)
+        _parsed, errors = self._validate_entries(files)
+        self.assertEqual(errors, [])
+
+        ids = self._collect_ids(json.loads(files["content.json"]))
+        self.assertEqual(len(ids), 44)
+        self.assertEqual(len(ids), len(set(ids)))
+
+    # 3. AUD-06 特殊分组名 -----------------------------------------------
+    def test_aud06_special_group_renders_round_trips_and_validates(self):
+        ir = valid_ir()
+        ir["cases"][0]["group"] = "正向-子分组-P0"
+        files = build_xmind_files(ir)
+        _parsed, errors = self._validate_entries(files)
+        self.assertEqual(errors, [])
+
+        parsed, parse_errors, _warnings, _titles = (
+            case_baseline._parse_xmind_from_content(json.loads(files["content.json"]))
+        )
+        self.assertEqual(parse_errors, [])
+        self.assertEqual(parsed["cases"][0]["group"], "正向-子分组-P0")
+        self.assertEqual(validate_baseline(parsed), [])
+
+        reserved = deepcopy(ir)
+        reserved["cases"][0]["group"] = ALLOWED_CASE_TYPES[0]
+        self.assertTrue(
+            any(
+                "不能使用测试类型名" in error
+                for error in validate_baseline(reserved)
+            )
+        )
+        bracketed = deepcopy(ir)
+        bracketed["cases"][0]["group"] = "[非法]"
+        self.assertTrue(
+            any("不得以“[”开头" in error for error in validate_baseline(bracketed))
+        )
+
+    # 4. AUD-05 / AUD-09 交错追溯 ----------------------------------------
+    def test_aud05_interleaved_traceability_splits_canvases_and_passes(self):
+        ir = self._interleaved_ir()
+        files = build_xmind_files(ir)
+        content = json.loads(files["content.json"])
+        self.assertEqual(
+            [sheet["title"] for sheet in content], ["测试用例", "需求追溯", "待确认项"]
+        )
+        self.assertEqual(
+            [topic["title"] for topic in self._attached(content[1]["rootTopic"])],
+            ["TRACE-C1", "TRACE-C2"],
+        )
+        self.assertEqual(
+            [topic["title"] for topic in self._attached(content[2]["rootTopic"])],
+            ["TRACE-P1", "TRACE-P2"],
+        )
+        _parsed, errors = self._validate_entries(files, baseline=ir)
+        self.assertEqual(errors, [])
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            baseline = root / "ir.json"
+            baseline.write_text(
+                json.dumps(ir, ensure_ascii=False), encoding="utf-8"
+            )
+            markdown = root / "case.md"
+            xmind = root / "case.xmind"
+            self.assertEqual(
+                render_cases_main(
+                    [
+                        "--baseline", str(baseline),
+                        "--markdown", str(markdown),
+                        "--xmind", str(xmind),
+                    ]
+                ),
+                0,
+            )
+            self.assertEqual(
+                validate_bundle(
+                    markdown_path=markdown,
+                    xmind_path=xmind,
+                    baseline_path=baseline,
+                ),
+                [],
+            )
+
+    def test_aud05_same_status_order_swap_is_rejected(self):
+        ir = self._interleaved_ir()
+        files = build_xmind_files(ir)
+
+        covered = json.loads(files["content.json"])
+        covered_entries = covered[1]["rootTopic"]["children"]["attached"]
+        covered_entries[0], covered_entries[1] = covered_entries[1], covered_entries[0]
+        _parsed, errors = self._validate_entries(
+            {
+                **files,
+                "content.json": json.dumps(
+                    covered, ensure_ascii=False
+                ).encode("utf-8"),
+            },
+            baseline=ir,
+        )
+        self.assertTrue(
+            any("追溯引用顺序与追溯表不一致" in error for error in errors), errors
+        )
+
+        pending = json.loads(files["content.json"])
+        pending_entries = pending[2]["rootTopic"]["children"]["attached"]
+        pending_entries[0], pending_entries[1] = pending_entries[1], pending_entries[0]
+        _parsed, errors = self._validate_entries(
+            {
+                **files,
+                "content.json": json.dumps(
+                    pending, ensure_ascii=False
+                ).encode("utf-8"),
+            },
+            baseline=ir,
+        )
+        self.assertTrue(
+            any("追溯条目顺序不一致" in error for error in errors), errors
+        )
+
+    # 5. AUD-07 逐层类型守卫 ---------------------------------------------
+    def test_aud07_type_tampering_returns_chinese_errors_without_crash(self):
+        def root(content):
+            return content[0]["rootTopic"]
+
+        def case_topic(content):
+            return self._find(root(content), "[TC-ZC-001] 正向-合法手机号注册成功")
+
+        variants = {
+            "notes 非对象": lambda content: root(content).__setitem__("notes", "bad"),
+            "notes.plain 非对象": lambda content: root(content).__setitem__(
+                "notes", {"plain": "bad"}
+            ),
+            "notes.plain.content 非字符串": lambda content: root(content).__setitem__(
+                "notes", {"plain": {"content": 123}}
+            ),
+            "children 非对象": lambda content: root(content).__setitem__(
+                "children", "bad"
+            ),
+            "children.attached 非数组": lambda content: root(content).__setitem__(
+                "children", {"attached": {"x": 1}}
+            ),
+            "children.attached 含非对象项": lambda content: root(content).__setitem__(
+                "children", {"attached": ["bad"]}
+            ),
+            "labels 非数组": lambda content: root(content).__setitem__("labels", "bad"),
+            "labels 含非字符串项": lambda content: case_topic(content).__setitem__(
+                "labels", [1, 2, 3]
+            ),
+            "rootTopic 为 null": lambda content: content[0].__setitem__("rootTopic", None),
+            "rootTopic 为数组": lambda content: content[0].__setitem__("rootTopic", []),
+            "sheet 非对象": lambda content: content.__setitem__(0, "bad"),
+        }
+        for label, mutate in variants.items():
+            with self.subTest(label=label):
+                try:
+                    _parsed, errors = self._validate_mutated(mutate)
+                except (AttributeError, TypeError) as exc:  # pragma: no cover
+                    self.fail(f"{label} 抛出 {type(exc).__name__}: {exc}")
+                self.assertTrue(errors, label)
+                self.assertTrue(
+                    any(
+                        re.search(r"[一-鿿]", error) for error in errors
+                    ),
+                    errors,
+                )
+
+    # 6. AUD-10 缺 meta.title -------------------------------------------
+    def test_aud10_missing_title_is_generated(self):
+        ir = valid_ir()
+        ir["meta"].pop("title")
+        files = build_xmind_files(ir)
+        content = json.loads(files["content.json"])
+        self.assertEqual(
+            content[0]["rootTopic"]["title"],
+            "测试用例 - 2026-11-24 - [注册]",
+        )
+        _parsed, errors = self._validate_entries(files)
+        self.assertEqual(errors, [])
+
+    # 7. AUD-16 多追溯引用顺序 -------------------------------------------
+    def test_aud16_multiple_refs_follow_trace_order(self):
+        case = deepcopy(valid_ir()["cases"][0])
+        case["traceability_refs"] = ["TRACE-C1", "TRACE-C2"]
+        forward = render_xmind_cases._build_case_topic(
+            case, {"TRACE-C1": 0, "TRACE-C2": 1}, 2
+        )
+        self.assertEqual(forward["labels"][-1], "追溯: TRACE-C1, TRACE-C2")
+        reversed_order = render_xmind_cases._build_case_topic(
+            case, {"TRACE-C2": 0, "TRACE-C1": 1}, 2
+        )
+        self.assertEqual(reversed_order["labels"][-1], "追溯: TRACE-C2, TRACE-C1")
+
+        ir = self._interleaved_ir()
+        ir["cases"][0]["traceability_refs"] = ["TRACE-C1", "TRACE-C2"]
+        parsed, errors, _w, _t = case_baseline._parse_xmind_from_content(
+            json.loads(build_xmind_files(ir)["content.json"])
+        )
+        self.assertEqual(errors, [])
+        self.assertEqual(
+            parsed["cases"][0]["traceability_refs"], ["TRACE-C1", "TRACE-C2"]
+        )
+
+    # 8. AUD-17 独立 CLI -------------------------------------------------
+    def test_aud17_cli_rejects_directory_and_invalid_ir(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            baseline = root / "ir.json"
+            baseline.write_text(
+                json.dumps(valid_ir(), ensure_ascii=False), encoding="utf-8"
+            )
+            output_dir = root / "outdir"
+            output_dir.mkdir()
+
+            stderr = io.StringIO()
+            with redirect_stderr(stderr), redirect_stdout(io.StringIO()):
+                code = render_xmind_cases.main(
+                    ["--baseline", str(baseline), "--output", str(output_dir)]
+                )
+            self.assertEqual(code, 1)
+            self.assertIn("不能是目录", stderr.getvalue())
+
+            stderr = io.StringIO()
+            with redirect_stderr(stderr), redirect_stdout(io.StringIO()):
+                code = render_xmind_cases.main(
+                    ["--baseline", str(output_dir), "--output", str(root / "x.xmind")]
+                )
+            self.assertEqual(code, 1)
+            self.assertTrue(stderr.getvalue().strip())
+            self.assertFalse((root / "x.xmind").exists())
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            baseline = root / "bad.json"
+            baseline.write_text(
+                json.dumps(
+                    {
+                        "schema_version": "2.0",
+                        "meta": {},
+                        "cases": [],
+                        "traceability": [],
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            output = root / "invalid.xmind"
+            stderr = io.StringIO()
+            with redirect_stderr(stderr), redirect_stdout(io.StringIO()):
+                code = render_xmind_cases.main(
+                    ["--baseline", str(baseline), "--output", str(output)]
+                )
+            self.assertEqual(code, 1)
+            self.assertTrue(stderr.getvalue().strip())
+            self.assertFalse(output.exists())
+            self.assertEqual(
+                sorted(path.name for path in root.iterdir()), ["bad.json"]
+            )
+
+    def test_aud17_cli_force_and_sheet_name(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            baseline = root / "ir.json"
+            baseline.write_text(
+                json.dumps(valid_ir(), ensure_ascii=False), encoding="utf-8"
+            )
+            target = root / "case.xmind"
+            self.assertEqual(
+                render_xmind_cases.main(
+                    ["--baseline", str(baseline), "--output", str(target)]
+                ),
+                0,
+            )
+            original = target.read_bytes()
+            target.write_bytes(b"stale")
+
+            stderr = io.StringIO()
+            with redirect_stderr(stderr), redirect_stdout(io.StringIO()):
+                code = render_xmind_cases.main(
+                    ["--baseline", str(baseline), "--output", str(target)]
+                )
+            self.assertEqual(code, 1)
+            self.assertIn("已存在", stderr.getvalue())
+            self.assertEqual(target.read_bytes(), b"stale")
+
+            self.assertEqual(
+                render_xmind_cases.main(
+                    [
+                        "--baseline", str(baseline),
+                        "--output", str(target),
+                        "--force",
+                    ]
+                ),
+                0,
+            )
+            self.assertEqual(target.read_bytes(), original)
+
+            custom = root / "custom.xmind"
+            self.assertEqual(
+                render_xmind_cases.main(
+                    [
+                        "--baseline", str(baseline),
+                        "--output", str(custom),
+                        "--sheet-name", "自定义画布",
+                    ]
+                ),
+                0,
+            )
+            with zipfile.ZipFile(custom) as archive:
+                content = json.loads(archive.read("content.json").decode("utf-8"))
+            self.assertEqual(content[0]["title"], "自定义画布")
+            self.assertEqual(
+                validate_xmind_cases.validate_xmind_file(
+                    custom, sheet_name="自定义画布"
+                ),
+                [],
+            )
+
+            fallback_ir = valid_ir()
+            fallback_ir["meta"]["sheet_name"] = "自定义默认"
+            fallback_baseline = root / "fallback.json"
+            fallback_baseline.write_text(
+                json.dumps(fallback_ir, ensure_ascii=False), encoding="utf-8"
+            )
+            fallback = root / "fallback.xmind"
+            self.assertEqual(
+                render_xmind_cases.main(
+                    ["--baseline", str(fallback_baseline), "--output", str(fallback)]
+                ),
+                0,
+            )
+            with zipfile.ZipFile(fallback) as archive:
+                content = json.loads(archive.read("content.json").decode("utf-8"))
+            self.assertEqual(content[0]["title"], "自定义默认")
+
+    # 10. B 组：画布与层级 ------------------------------------------------
+    def test_b_group_canvas_and_hierarchy_guards(self):
+        def root(content):
+            return content[0]["rootTopic"]
+
+        def first_module(content):
+            return self._attached(root(content))[0]
+
+        def first_item(content):
+            case = self._case_topic(content)
+            steps = self._find(case, "测试步骤")
+            return self._attached(steps)[0]
+
+        grouped = self._grouped_ir()
+
+        def nested_group(content):
+            group = self._attached(self._attached(root(content))[0])[0]
+            group["children"]["attached"].append(
+                {"id": "nested-group", "class": "topic", "title": "嵌套分组"}
+            )
+
+        def deep_topic(content):
+            first_item(content)["children"] = {
+                "attached": [
+                    {"id": "deep-topic", "class": "topic", "title": "更深一层"}
+                ]
+            }
+
+        variants = [
+            (
+                "缺 structureClass",
+                lambda content: root(content).pop("structureClass"),
+                "structureClass 必须为",
+                None,
+            ),
+            (
+                "错误 structureClass",
+                lambda content: root(content).__setitem__(
+                    "structureClass", "org.xmind.ui.map"
+                ),
+                "structureClass 必须为",
+                None,
+            ),
+            (
+                "缺 class",
+                lambda content: first_module(content).pop("class"),
+                '"class": "topic"',
+                None,
+            ),
+            (
+                "重复主题 id",
+                lambda content: first_module(content).__setitem__(
+                    "id", root(content)["id"]
+                ),
+                "id 重复",
+                None,
+            ),
+            (
+                "空模块",
+                lambda content: first_module(content).__setitem__("title", ""),
+                "模块节点的 title 必须为非空字符串",
+                None,
+            ),
+            ("嵌套分组", nested_group, "禁止嵌套分组", grouped),
+            (
+                "多余画布",
+                lambda content: content.append(
+                    {
+                        "id": "extra-sheet",
+                        "class": "sheet",
+                        "title": "多余画布",
+                        "rootTopic": {
+                            "id": "extra-root",
+                            "class": "topic",
+                            "title": "多余画布",
+                        },
+                    }
+                ),
+                "包含多余画布",
+                None,
+            ),
+            (
+                "缺需求追溯画布",
+                lambda content: content.pop(1),
+                "缺少“需求追溯”画布",
+                None,
+            ),
+            ("深度超过 6 层", deep_topic, "嵌套深度超过 6 层", grouped),
+        ]
+        for label, mutate, expected, ir in variants:
+            with self.subTest(label=label):
+                _parsed, errors = self._validate_mutated(mutate, ir=ir)
+                self.assertTrue(errors, label)
+                self.assertTrue(
+                    any(expected in error for error in errors),
+                    f"{label}: {errors}",
+                )
+
+    # 11. C 组：字段、标签与枚举 -----------------------------------------
+    def test_c_group_field_label_and_enum_guards(self):
+        case_title = "[TC-ZC-001] 正向-合法手机号注册成功"
+
+        def case_topic(content):
+            return self._find(content[0]["rootTopic"], case_title)
+
+        def field(content, label):
+            return self._find(case_topic(content), label)
+
+        def swap_fields(content):
+            fields = case_topic(content)["children"]["attached"]
+            data_index = next(
+                index for index, node in enumerate(fields) if node["title"] == "测试数据"
+            )
+            steps_index = next(
+                index for index, node in enumerate(fields) if node["title"] == "测试步骤"
+            )
+            fields[data_index], fields[steps_index] = (
+                fields[steps_index],
+                fields[data_index],
+            )
+
+        def remove_expected(content):
+            fields = case_topic(content)["children"]["attached"]
+            fields.remove(field(content, "预期结果"))
+
+        def unnumbered_items(content):
+            steps = field(content, "测试步骤")
+            items = steps["children"]["attached"]
+            items.append(deepcopy(items[0]))
+
+        def leaf_with_child(content):
+            item = self._attached(field(content, "测试步骤"))[0]
+            item["children"] = {
+                "attached": [
+                    {"id": "leaf-child", "class": "topic", "title": "非法子节点"}
+                ]
+            }
+
+        variants = [
+            ("字段乱序", swap_fields, "字段顺序必须为"),
+            ("缺必填字段", remove_expected, "缺少必填字段“预期结果”"),
+            ("多项漏编号", unnumbered_items, "编号开头"),
+            ("叶节点带子节点", leaf_with_child, "列表项不得包含子节点"),
+            (
+                "labels 长度非法",
+                lambda content: case_topic(content).__setitem__(
+                    "labels", case_topic(content)["labels"][:2]
+                ),
+                "labels 长度必须为 3 或 4",
+            ),
+            (
+                "labels[0] 非枚举",
+                lambda content: case_topic(content)["labels"].__setitem__(
+                    0, "非法类型"
+                ),
+                "labels 第 1 项必须为",
+            ),
+            (
+                "[待确认] 残留",
+                lambda content: self._attached(field(content, "预期结果"))[0].__setitem__(
+                    "title", "[待确认] 结果待定"
+                ),
+                "不得保留 [待确认] 标记",
+            ),
+        ]
+        for label, mutate, expected in variants:
+            with self.subTest(label=label):
+                _parsed, errors = self._validate_mutated(mutate)
+                self.assertTrue(errors, label)
+                self.assertTrue(
+                    any(expected in error for error in errors),
+                    f"{label}: {errors}",
+                )
+
+    # 12. D 组：追溯一致性 ------------------------------------------------
+    def test_d_group_traceability_guards(self):
+        def trace_entry(content):
+            return self._attached(content[1]["rootTopic"])[0]
+
+        def drop_leaf(content):
+            trace_entry(content)["children"]["attached"].pop()
+
+        def mismatch_case_link(content):
+            for child in self._attached(trace_entry(content)):
+                if child["title"].startswith("关联用例: "):
+                    child["title"] = "关联用例: TC-ZC-999"
+                    return
+            self.fail("未找到关联用例子叶")
+
+        variants = [
+            ("追溯条目缺子叶", drop_leaf, "必须恰好包含 4 个子节点"),
+            ("关联用例不一致", mismatch_case_link, "关联用例与正文引用不一致"),
+            (
+                "已覆盖条目标签错误",
+                lambda content: trace_entry(content).__setitem__(
+                    "labels", ["待确认"]
+                ),
+                'labels 必须为 ["已覆盖"]',
+            ),
+        ]
+        for label, mutate, expected in variants:
+            with self.subTest(label=label):
+                _parsed, errors = self._validate_mutated(mutate)
+                self.assertTrue(errors, label)
+                self.assertTrue(
+                    any(expected in error for error in errors),
+                    f"{label}: {errors}",
+                )
+
+
+class XMindOrchestrationCoverageTests(unittest.TestCase):
+    """AUD-34-1 item 13 + AUD-18: bundle, export/inspect/sync and lock rollback."""
+
+    @staticmethod
+    def _render_three(root: Path, ir: dict | None = None) -> tuple[Path, Path, Path]:
+        baseline = root / "ir.json"
+        baseline.write_text(
+            json.dumps(ir or valid_ir_two_cases(), ensure_ascii=False),
+            encoding="utf-8",
+        )
+        markdown = root / "case.md"
+        excel = root / "case.xlsx"
+        xmind = root / "case.xmind"
+        code = render_cases_main(
+            [
+                "--baseline", str(baseline),
+                "--markdown", str(markdown),
+                "--excel", str(excel),
+                "--xmind", str(xmind),
+            ]
+        )
+        if code != 0:
+            raise AssertionError(f"render_cases 退出码 {code}")
+        return markdown, excel, xmind
+
+    def test_bundle_all_format_combinations(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            markdown, excel, xmind = self._render_three(root)
+            combinations = [
+                (["--xmind", str(xmind)], 0),
+                (["--markdown", str(markdown), "--xmind", str(xmind)], 0),
+                (["--excel", str(excel), "--xmind", str(xmind)], 0),
+                (
+                    [
+                        "--markdown", str(markdown),
+                        "--excel", str(excel),
+                        "--xmind", str(xmind),
+                    ],
+                    0,
+                ),
+                (
+                    ["--coverage-only", "--markdown", str(markdown), "--xmind", str(xmind)],
+                    0,
+                ),
+                (
+                    ["--coverage-only", "--excel", str(excel), "--xmind", str(xmind)],
+                    0,
+                ),
+                (
+                    [
+                        "--coverage-only",
+                        "--markdown", str(markdown),
+                        "--excel", str(excel),
+                        "--xmind", str(xmind),
+                    ],
+                    0,
+                ),
+            ]
+            for argv, expected in combinations:
+                with self.subTest(argv=argv):
+                    with redirect_stderr(io.StringIO()), redirect_stdout(
+                        io.StringIO()
+                    ):
+                        self.assertEqual(validate_bundle_main(argv), expected)
+
+            with redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()):
+                with self.assertRaises(SystemExit) as context:
+                    validate_bundle_main(["--coverage-only", "--xmind", str(xmind)])
+            self.assertEqual(context.exception.code, 2)
+
+    def test_export_inspect_and_sync_remaining_combinations(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            markdown, excel, xmind = self._render_three(root)
+            combos = {
+                "xmind": ["--xmind", str(xmind)],
+                "md+xmind": ["--markdown", str(markdown), "--xmind", str(xmind)],
+                "excel+xmind": ["--excel", str(excel), "--xmind", str(xmind)],
+                "three": [
+                    "--markdown", str(markdown),
+                    "--excel", str(excel),
+                    "--xmind", str(xmind),
+                ],
+            }
+            for name, argv in combos.items():
+                with self.subTest(export=name):
+                    output = root / f"export-{name}.json"
+                    with redirect_stderr(io.StringIO()), redirect_stdout(
+                        io.StringIO()
+                    ):
+                        code = case_baseline.main(
+                            ["export", *argv, "--output", str(output)]
+                        )
+                    self.assertEqual(code, 0)
+                    exported = json.loads(output.read_text(encoding="utf-8"))
+                    self.assertEqual(len(exported["cases"]), 2)
+
+            stdout = io.StringIO()
+            with redirect_stderr(io.StringIO()), redirect_stdout(stdout):
+                code = case_baseline.main(
+                    ["inspect", "--xmind", str(xmind), "--list"]
+                )
+            self.assertEqual(code, 0)
+            self.assertIn("画布：测试用例、需求追溯", stdout.getvalue())
+
+            stdout = io.StringIO()
+            with redirect_stderr(io.StringIO()), redirect_stdout(stdout):
+                code = case_baseline.main(
+                    [
+                        "inspect",
+                        "--markdown", str(markdown),
+                        "--excel", str(excel),
+                        "--xmind", str(xmind),
+                        "--merged",
+                        "--list",
+                    ]
+                )
+            self.assertEqual(code, 0)
+            self.assertNotIn("跨源摘要不一致", stdout.getvalue())
+
+            new_xmind = root / "synced.xmind"
+            with redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()):
+                self.assertEqual(
+                    sync_artifacts_main(
+                        [
+                            "--from-markdown", str(markdown),
+                            "--xmind", str(new_xmind),
+                        ]
+                    ),
+                    0,
+                )
+            self.assertTrue(new_xmind.is_file())
+
+            synced_excel = root / "synced.xlsx"
+            synced_xmind = root / "synced-three.xmind"
+            with redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()):
+                self.assertEqual(
+                    sync_artifacts_main(
+                        [
+                            "--from-markdown", str(markdown),
+                            "--excel", str(synced_excel),
+                            "--xmind", str(synced_xmind),
+                            "--default-design-method", "等价类划分",
+                        ]
+                    ),
+                    0,
+                )
+            self.assertTrue(synced_excel.is_file())
+            self.assertTrue(synced_xmind.is_file())
+
+    def test_render_lock_rollback_keeps_targets_untouched(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            baseline = root / "ir.json"
+            baseline.write_text(
+                json.dumps(valid_ir(), ensure_ascii=False), encoding="utf-8"
+            )
+            markdown = root / "case.md"
+            excel = root / "case.xlsx"
+            xmind = root / "case.xmind"
+            real_replace = validation_utils.replace_file_atomic
+
+            def flaky_replace(temp_path, target_path):
+                target = Path(target_path)
+                if target.suffix == ".xmind" and not target.name.startswith("."):
+                    raise FileLockedError(
+                        f"文件被占用，无法写入：{target}（如 XMind）。"
+                    )
+                return real_replace(temp_path, target_path)
+
+            stderr = io.StringIO()
+            with mock.patch.object(
+                validation_utils, "replace_file_atomic", side_effect=flaky_replace
+            ), redirect_stderr(stderr), redirect_stdout(io.StringIO()):
+                code = render_cases_main(
+                    [
+                        "--baseline", str(baseline),
+                        "--markdown", str(markdown),
+                        "--excel", str(excel),
+                        "--xmind", str(xmind),
+                    ]
+                )
+            self.assertEqual(code, 1)
+            self.assertFalse(markdown.exists())
+            self.assertFalse(excel.exists())
+            self.assertFalse(xmind.exists())
+            self.assertTrue(baseline.is_file())
+            self.assertEqual(
+                [path.name for path in root.iterdir() if path.name.startswith(".")],
+                [],
+            )
+            self.assertIn("写出文件失败", stderr.getvalue())
+            self.assertIn("XMind", stderr.getvalue())
+
+    def test_aud18_bundle_parses_xmind_only_once(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            markdown, _excel, xmind = self._render_three(root)
+
+            real_validate = validate_traceability_bundle.validate_xmind_file_with_ir
+            with mock.patch.object(
+                validate_traceability_bundle,
+                "validate_xmind_file_with_ir",
+                side_effect=real_validate,
+            ) as patched:
+                self.assertEqual(
+                    validate_bundle(markdown_path=markdown, xmind_path=xmind), []
+                )
+            self.assertEqual(patched.call_count, 1)
+
+            real_parse = validate_traceability_bundle.parse_xmind_to_ir
+            with mock.patch.object(
+                validate_traceability_bundle,
+                "parse_xmind_to_ir",
+                side_effect=real_parse,
+            ) as patched:
+                self.assertEqual(
+                    validate_bundle(
+                        markdown_path=markdown,
+                        xmind_path=xmind,
+                        coverage_only=True,
+                    ),
+                    [],
+                )
+            self.assertEqual(patched.call_count, 1)
+
+    def test_aud34_3_sync_new_xmind_has_no_excel_design_method_hint(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            markdown = root / "case.md"
+            markdown.write_text(
+                render_markdown(normalize_baseline(valid_ir())), encoding="utf-8"
+            )
+            xmind = root / "new.xmind"
+
+            _ir, errors, warnings = prepare_sync_ir(markdown, xmind_path=xmind)
+            self.assertEqual(errors, [])
+            self.assertFalse(
+                any("design_method" in warning for warning in warnings), warnings
+            )
+
+            stderr = io.StringIO()
+            with redirect_stderr(stderr), redirect_stdout(io.StringIO()):
+                code = sync_artifacts_main(
+                    ["--from-markdown", str(markdown), "--xmind", str(xmind)]
+                )
+            self.assertEqual(code, 0)
+            self.assertTrue(xmind.is_file())
+            self.assertNotIn(
+                "需从 Excel 合并或手工补充 design_method", stderr.getvalue()
+            )
+            self.assertNotIn("design_method", stderr.getvalue())
 
 
 if __name__ == "__main__":

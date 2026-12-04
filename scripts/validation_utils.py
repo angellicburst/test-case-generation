@@ -91,7 +91,7 @@ def is_file_locked_error(exc: OSError) -> bool:
 def _file_locked_message(path: Path) -> str:
     return (
         f"文件被占用，无法写入：{path}。"
-        "请先关闭正在打开该文件的程序（如 Excel、WPS 或编辑器）后重试。"
+        "请先关闭正在打开该文件的程序（如 Excel、WPS、XMind 或编辑器）后重试。"
     )
 
 
@@ -102,7 +102,7 @@ def _file_unwritable_message(path: Path) -> str:
 def _file_denied_message(path: Path) -> str:
     return (
         f"无法写入：{path}（文件可能被其他程序占用或权限不足）。"
-        "请先关闭占用程序（如 Excel、WPS）并检查写入权限后重试。"
+        "请先关闭占用程序（如 Excel、WPS、XMind）并检查写入权限后重试。"
     )
 
 
