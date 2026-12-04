@@ -61,49 +61,47 @@ def render_markdown(ir: dict[str, Any]) -> str:
 
     lines: list[str] = [f"# {meta['title']}", "", f"> 用例数量: 用例 {len(cases)} 条", ""]
 
-    tree: dict[str, dict[str, dict[str, list[dict[str, Any]]]]] = {}
+    tree: dict[str, dict[str, list[dict[str, Any]]]] = {}
     for case in canonical_tree_order(cases):
-        tree.setdefault(case["module"], {}).setdefault(case["type"], {}).setdefault(
-            case["group"], []
-        ).append(case)
+        module_key = str(case.get("module") or "").strip()
+        group_key = str(case.get("group") or "").strip()
+        tree.setdefault(module_key, {}).setdefault(group_key, []).append(case)
 
-    for module, types in tree.items():
+    for module, groups in tree.items():
         lines.extend([f"- [ ] {module}", ""])
-        for type_name, groups in types.items():
-            lines.extend([f"  - [ ] {type_name}", ""])
-            for group, group_cases in groups.items():
-                if group:
-                    lines.extend([f"    - [ ] {group}", ""])
-                case_indent = 6 if group else 4
-                field_indent = case_indent + 2
-                for case in group_cases:
-                    lines.extend(
-                        [
-                            " " * case_indent
-                            + f"- [ ] {case['polarity']}-{case['title']}-{case['priority']}",
-                            "",
-                        ]
-                    )
-                    refs = sorted(
-                        case["traceability_refs"],
-                        key=lambda ref: trace_order.get(ref, default_order),
-                    )
-                    lines.extend(
-                        [
-                            " " * field_indent
-                            + f"> [{case['id']}] 追溯: {', '.join(refs)}",
-                            "",
-                        ]
-                    )
-                    for label, key, required in FIELDS:
-                        items = normalize_list_items(case.get(key))
-                        if not items:
-                            if required:
-                                lines.extend([" " * field_indent + f"- {label}", ""])
-                            continue
-                        lines.extend([" " * field_indent + f"- {label}", ""])
-                        lines.extend(_render_items(items, case_indent + 4))
-                        lines.append("")
+        for group, group_cases in groups.items():
+            if group:
+                lines.extend([f"  - [ ] {group}", ""])
+            case_indent = 4 if group else 2
+            field_indent = case_indent + 2
+            for case in group_cases:
+                lines.extend(
+                    [
+                        " " * case_indent
+                        + f"- [ ] [{case['type']}] {case['polarity']}-{case['title']}-{case['priority']}",
+                        "",
+                    ]
+                )
+                refs = sorted(
+                    case["traceability_refs"],
+                    key=lambda ref: trace_order.get(ref, default_order),
+                )
+                lines.extend(
+                    [
+                        " " * field_indent
+                        + f"> [{case['id']}] 追溯: {', '.join(refs)}",
+                        "",
+                    ]
+                )
+                for label, key, required in FIELDS:
+                    items = normalize_list_items(case.get(key))
+                    if not items:
+                        if required:
+                            lines.extend([" " * field_indent + f"- {label}", ""])
+                        continue
+                    lines.extend([" " * field_indent + f"- {label}", ""])
+                    lines.extend(_render_items(items, case_indent + 4))
+                    lines.append("")
 
     lines.extend(["## 需求追溯", "", "### 需求追溯表", ""])
     covered_rows = [

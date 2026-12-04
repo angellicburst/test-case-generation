@@ -104,6 +104,7 @@ def validate_bundle(
                     "基线 IR",
                     "Markdown",
                     include_design_method=False,
+                    compare_case_order=False,
                 )
             )
         if excel_ir and not (coverage_only and excel_errors):

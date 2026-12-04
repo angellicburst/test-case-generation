@@ -143,6 +143,8 @@ python "{本目录}/scripts/validate_excel_cases.py" "<文件.xlsx>" [--sheet-na
 python "{本目录}/scripts/validate_traceability_bundle.py" --markdown "<文件.md>" --excel "<文件.xlsx>" [--baseline "<ir.json>"] [--sheet-name "测试用例"] [--coverage-only]
 ```
 
+Markdown 与 `--baseline` 比对校验用例集合、逐条内容与追溯一致性；用例行序由 `render_cases.py` / `sync_artifacts.py` 统一生成，无需人工对齐；Excel 与 Markdown 的行序由 `validate_traceability_bundle.py` 交叉校验一致。
+
 `render_cases.py` 与 `sync_artifacts.py` 都会先渲染到临时文件、全量校验，再备份并原子替换；任一写入失败会回滚并提示文件占用。渲染成功后会以 `提示：` 前缀向 `stderr` 输出非阻断结构警告（如 `post_operations`/`test_data` 仅填 `无`/`暂无`/`N/A` 占位词、模块与分组同名），这些不阻断出稿，按提示留空数组 `[]` 或删除冗余分组即可。`render_cases.py` 检测到输出已存在时默认拒绝覆盖，任务开始前已存在的文件须用户确认后追加 `--force`；同一轮内覆盖本次刚生成的文件无需重复确认。`sync_artifacts.py` 属维护模式，用户提出更新即授权覆盖指定文件。
 
 **Excel 被占用时**：脚本会提示“文件被占用”并回滚，临时 IR 保留在原处。关闭 Excel/WPS 后原样重跑同一条命令即可，不要改成只写 Markdown 或另存候选文件——那会让两种格式不同步。只读文件与目录权限不足会分别提示“文件不可写”与“输出目录不可写”。
@@ -161,7 +163,7 @@ python "{本目录}/scripts/validate_traceability_bundle.py" --markdown "<文件
 ## 关键规则速览
 
 - 通用设计规则（功能点拆分、测试类型、优先级、边界、断言、数据隔离、ID 稳定、待确认收敛等）见 [测试规则](references/test-rules.md)。
-- Markdown：`- [ ]` 任务树；用例标题只写 `{正向|反向}-{标题}-{P0..P4}`；下一行是 `> [TC-ID] 追溯: TRACE-ID`；5 个内容字段按 前置操作 → 测试数据 → 测试步骤 → 预期结果 → 后置操作 排列；文末 `## 需求追溯` / `### 需求追溯表`，有待确认项时增加 `### 待确认项`。详见 [Markdown 规范](references/markdown-format.md)。
+- Markdown：`- [ ]` 任务树；用例行写 `[{测试类型}] {正向|反向}-{标题}-{P0..P4}`，层级为模块 → 可选子模块 → 用例；下一行是 `> [TC-ID] 追溯: TRACE-ID`；5 个内容字段按 前置操作 → 测试数据 → 测试步骤 → 预期结果 → 后置操作 排列；文末 `## 需求追溯` / `### 需求追溯表`，有待确认项时增加 `### 待确认项`。详见 [Markdown 规范](references/markdown-format.md)。
 - Excel：11 列固定表头（追溯 ID、用例 ID、用例标题、用例类型、设计方法、优先级、前置操作、测试数据、测试步骤、预期结果、后置操作），C 列用 `[{模块}] {用例标题}` 格式承载模块；`测试用例` / `生成说明` / `需求追溯` 三个工作表，有待确认项时增加 `待确认项`；仅纯文本，不含公式。详见 [Excel 规范](references/excel-format.md)。
 - 用例 ID 为 `TC-{需求简写}-{3 位流水号}`，是永久主键：删除可跳号，新增取最大值 +1；首轮对外汇报后默认保持稳定，未经用户明确指令定稿/重排不得擅自重排（详见[测试规则](references/test-rules.md#用例-id-稳定策略)）。
 - 追溯条目用 `待覆盖`、`已覆盖`、`待确认` 管理，内嵌在产物中并与用例双向关联；交付前不得残留 `待覆盖`。详见 [需求追溯与待确认规范](references/traceability-matrix.md)。
@@ -178,7 +180,7 @@ python "{本目录}/scripts/validate_traceability_bundle.py" --markdown "<文件
 
 **Markdown 校验失败**
 
-优先检查：一级标题与 `> 用例数量: 用例 N 条` 是否存在且数量一致；用例项是否使用 `- [ ]`；类型是否为 `正向` / `反向`；层级是否为模块 → 测试类型 →（可选分组）→ 用例；5 个字段顺序与必填项是否完整；引用行是否为 `> [TC-ID] 追溯: ...` 且顺序与追溯表一致。多项字段编号可用 `--fix` 处理。
+优先检查：一级标题与 `> 用例数量: 用例 N 条` 是否存在且数量一致；用例项是否使用 `- [ ]`；前置 `[{测试类型}]` 标签是否有效；层级是否为模块 →（可选子模块）→ 用例，且未以测试类型作模块或子模块；5 个字段顺序与必填项是否完整；引用行是否为 `> [TC-ID] 追溯: ...` 且顺序与追溯表一致。多项字段编号可用 `--fix` 处理。
 
 **Excel 校验失败**
 

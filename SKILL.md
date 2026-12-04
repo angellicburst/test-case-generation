@@ -54,7 +54,7 @@ description: >
 渲染前按[交付前检查](#交付前检查)除末条外自检 IR，再做最小能力预检：
 
 - 能力异常分级（脚本在 `{技能根目录}/scripts/`）：① 缺 `openpyxl` → 不可生成/校验 Excel，给出“安装依赖 / 仅出 Markdown”；② 校验脚本缺失 → 报路径与影响，确认后标注“未校验”继续（不得伪称通过）；③ 无法执行命令 → 跳过预检，MD 标注“未校验”，Excel 说明不具备生成条件。
-- 执行 `render_cases.py`：统一渲染、校验与原子写入；不提前 `--cleanup-baseline`；输出已存在须确认后加 `--force`（同轮重渲染除外）。失败修正 IR 重跑；Excel 占用时脚本已回滚并保留 IR，关闭后重跑，严禁拆写单格式或留候选文件。渲染按 `模块 → 类型 → 分组` 自动重排用例树（见[Markdown 规范](references/markdown-format.md#人工改稿与维护)）。
+- 执行 `render_cases.py`：统一渲染、校验与原子写入；不提前 `--cleanup-baseline`；输出已存在须确认后加 `--force`（同轮重渲染除外）。失败修正 IR 重跑；Excel 占用时脚本已回滚并保留 IR，关闭后重跑，严禁拆写单格式或留候选文件。渲染按 `模块 → 子模块（可空，无子模块置末）→ 组内按测试类型固定序` 自动重排用例树（见[Markdown 规范](references/markdown-format.md#人工改稿与维护)）。
 
 `render_cases.py` 已内置双格式与跨格式全量校验，渲染成功后不再单跑校验脚本；立即用 `case_baseline.py inspect [--merged]` 抽查（双格式同传 `--markdown`/`--excel`/`--merged`）；当产物中不存在未解决的 `待确认` 条目、汇报中无待裁决后续变更且抽查无误后，才执行 `case_baseline.py cleanup --baseline "<ir.json>"` 清理 IR，仍有待确认或待裁决项时保留临时 IR 至确认收敛。**严禁用 `grep`/`sed`/`awk`/`paste` 或自写 `python -c`/heredoc 提取结构化字段、拼装 ID↔标题映射或替代 `inspect` 核验产物**：查全量用例/追溯目录与 ID 映射一律用 `inspect [--merged] --list`，核验用例与追溯明细一律用 `inspect [--merged] --ids ... --trace-ids ...`（`--ids` 覆盖全部修改/新增用例，`--trace-ids` 覆盖涉及条目；确认维护按旧口径关键词回扫定位 ID 的合法通道见[测试规则](references/test-rules.md#确认维护)）。`inspect` 输出必须完整读取，**严禁叠加 `head`/`tail`/`sed`/`more` 等管道截断**；用例或追溯条目较多时，先用 `inspect [--merged] --list` 核对全量目录，再按 `--ids`/`--trace-ids` 分批（每批约 10 条）完整查看明细。`check` 默认验证终态 IR 或终态基线一致性，起草中无派生 `case_ids` 的 IR 仅可用 `--draft`，不作渲染前置。校验通过不代表业务正确，发现问题按第 6 步改 IR 重渲染。
 
@@ -100,5 +100,5 @@ python "{技能根目录}/scripts/validate_traceability_bundle.py" [--markdown "
 - [ ] 所有原始材料（PRD、设计文档等）已覆盖条目未改写（情形 2 删除作废条目、情形 3 转 `待确认` 例外）、确认日期为实际对话日、待复核分歧不清空 `待确认`（细则见[追溯规范](references/traceability-matrix.md#待确认项的记录与收敛)）。
 - [ ] 确认修改后标题、前置、步骤观测、预期、后置与追溯引用闭环（见[测试规则](references/test-rules.md#确认维护)）。
 - [ ] 确认跨模块口径或推翻既有假设后，已按旧关键词全量回扫受影响用例并闭环（见[测试规则](references/test-rules.md#确认维护)）。
-- [ ] 模块按独立进程/接口/页面/定时任务拆分，不以测试类型作模块（见[测试规则](references/test-rules.md#功能点拆分与用例组织)）。
+- [ ] 模块按独立进程/接口/页面/定时任务拆分，不以测试类型作模块或子模块（见[测试规则](references/test-rules.md#功能点拆分与用例组织)）。
 - [ ] 已通过 `render_cases.py` 全量校验（双格式渲染内置跨格式校验；分步渲染须补跑 `validate_traceability_bundle.py --coverage-only`）与 `inspect [--merged]` 抽查本轮全部修改范围；无待确认、汇报无待裁决后续变更时已 `cleanup` 清理临时 IR；经确认标注“未校验”的除外。

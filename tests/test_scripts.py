@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 import os
+import random
 import re
 import subprocess
 import sys
@@ -79,23 +80,21 @@ V2_MARKDOWN = """# 测试用例 - 2026-11-24 - [注册]
 
 - [ ] 注册模块
 
-  - [ ] 功能测试
+  - [ ] [功能测试] 正向-提交合法注册-P0
 
-    - [ ] 正向-提交合法注册-P0
+    > [TC-ZC-001] 追溯: TRACE-REG-001
 
-      > [TC-ZC-001] 追溯: TRACE-REG-001
+    - 前置操作
 
-      - 前置操作
+      - 用户未注册。
 
-        - 用户未注册。
+    - 测试步骤
 
-      - 测试步骤
+      - 提交注册。
 
-        - 提交注册。
+    - 预期结果
 
-      - 预期结果
-
-        - 注册成功。
+      - 注册成功。
 
 ## 需求追溯
 
@@ -246,7 +245,7 @@ class MarkdownV2Tests(unittest.TestCase):
         self.assertEqual(validate(text), [])
 
     def test_parser_rejects_continuation_before_first_item(self):
-        text = V2_MARKDOWN.replace("        - 用户未注册。", "        用户未注册。")
+        text = V2_MARKDOWN.replace("      - 用户未注册。", "      用户未注册。")
         self._assert_error(text, "首个列表项之前出现续行")
 
     def test_bundled_template_is_valid(self):
@@ -263,7 +262,7 @@ class MarkdownV2Tests(unittest.TestCase):
         single_markers = ("* ", "+ ")
         for marker in single_markers:
             with self.subTest(kind="single", marker=marker):
-                text = V2_MARKDOWN.replace("        - 提交注册。", f"        {marker}提交注册。")
+                text = V2_MARKDOWN.replace("      - 提交注册。", f"      {marker}提交注册。")
                 self.assertTrue(
                     any("仅有一项时必须使用无序列表" in error for error in validate(text)),
                     validate(text),
@@ -273,8 +272,8 @@ class MarkdownV2Tests(unittest.TestCase):
         for first, second in multi_markers:
             with self.subTest(kind="multiple", first=first, second=second):
                 text = V2_MARKDOWN.replace(
-                    "        - 提交注册。",
-                    f"        {first}提交注册。\n        {second}点击保存。",
+                    "      - 提交注册。",
+                    f"      {first}提交注册。\n      {second}点击保存。",
                 )
                 self.assertTrue(
                     any("必须全部使用有序列表" in error for error in validate(text)),
@@ -285,28 +284,28 @@ class MarkdownV2Tests(unittest.TestCase):
                     path.write_text(text, encoding="utf-8")
                     self.assertEqual(validate_markdown_main([str(path), "--fix"]), 0)
                     fixed = path.read_text(encoding="utf-8")
-                self.assertIn("        1. 提交注册。", fixed)
-                self.assertIn("        2. 点击保存。", fixed)
+                self.assertIn("      1. 提交注册。", fixed)
+                self.assertIn("      2. 点击保存。", fixed)
                 self.assertEqual(validate(fixed), [])
 
     def test_plus_marker_normalization_preserves_nested_continuation_text(self):
         self.assertEqual(normalize_list_items(["+ 丁", "+1+1"]), ["丁", "+1+1"])
         text = V2_MARKDOWN.replace(
-            "        - 提交注册。", "        - 提交注册。\n          +1+1"
+            "      - 提交注册。", "      - 提交注册。\n        +1+1"
         )
         parsed, errors, _ = case_baseline.parse_markdown_text(text)
         self.assertEqual(errors, [])
         self.assertEqual(parsed["cases"][0]["steps"], ["提交注册。；+1+1"])
 
     def test_six_space_case_indent_requires_group_node(self):
-        case_line = "    - [ ] 正向-提交合法注册-P0"
-        text = V2_MARKDOWN.replace(case_line, "      - [ ] 正向-提交合法注册-P0")
+        case_line = "  - [ ] [功能测试] 正向-提交合法注册-P0"
+        text = V2_MARKDOWN.replace(case_line, "    - [ ] [功能测试] 正向-提交合法注册-P0")
         _, errors, _ = case_baseline.parse_markdown_text(text)
         self.assertTrue(any("缺少分组节点" in error for error in errors), errors)
 
-        invalid_indent = V2_MARKDOWN.replace(case_line, "  - [ ] 正向-提交合法注册-P0")
+        invalid_indent = V2_MARKDOWN.replace(case_line, "- [ ] [功能测试] 正向-提交合法注册-P0")
         _, errors, _ = case_baseline.parse_markdown_text(invalid_indent)
-        self.assertTrue(any("必须为 4 或 6" in error for error in errors), errors)
+        self.assertTrue(any("必须为 2 或 4" in error for error in errors), errors)
         self.assertFalse(any("缺少分组节点" in error for error in errors), errors)
 
     def test_checked_state_and_deep_heading_rejected(self):
@@ -315,7 +314,7 @@ class MarkdownV2Tests(unittest.TestCase):
             "不得使用已完成标记",
         )
         self._assert_error(
-            V2_MARKDOWN.replace("  - [ ] 功能测试", "#### 深层标题\n\n  - [ ] 功能测试"),
+            V2_MARKDOWN.replace("  - [ ] [功能测试] 正向-提交合法注册-P0", "#### 深层标题\n\n  - [ ] [功能测试] 正向-提交合法注册-P0"),
             "不得使用四级及更深标题",
         )
 
@@ -346,10 +345,10 @@ class MarkdownV2Tests(unittest.TestCase):
 
     def test_field_order_and_unknown_fields(self):
         swapped = V2_MARKDOWN.replace(
-            "      - 测试步骤\n\n        - 提交注册。\n\n"
-            "      - 预期结果\n\n        - 注册成功。",
-            "      - 预期结果\n\n        - 注册成功。\n\n"
-            "      - 测试步骤\n\n        - 提交注册。",
+            "    - 测试步骤\n\n      - 提交注册。\n\n"
+            "    - 预期结果\n\n      - 注册成功。",
+            "    - 预期结果\n\n      - 注册成功。\n\n"
+            "    - 测试步骤\n\n      - 提交注册。",
         )
         self._assert_error(swapped, "顺序错误")
         self._assert_error(
@@ -360,27 +359,27 @@ class MarkdownV2Tests(unittest.TestCase):
         )
 
     def test_required_fields_must_exist(self):
-        text = V2_MARKDOWN.replace("      - 测试步骤\n\n        - 提交注册。\n\n", "")
+        text = V2_MARKDOWN.replace("    - 测试步骤\n\n      - 提交注册。\n\n", "")
         self._assert_error(text, "缺少必填字段“测试步骤”")
 
     def test_reference_line_is_required_and_indented(self):
         self._assert_error(
-            V2_MARKDOWN.replace("      > [TC-ZC-001] 追溯: TRACE-REG-001\n\n", ""),
+            V2_MARKDOWN.replace("    > [TC-ZC-001] 追溯: TRACE-REG-001\n\n", ""),
             "首个非空行必须是引用行",
         )
         self._assert_error(
-            V2_MARKDOWN.replace("      > [TC-ZC-001]", "        > [TC-ZC-001]"),
-            "引用行缩进必须为 6 个空格",
+            V2_MARKDOWN.replace("    > [TC-ZC-001]", "      > [TC-ZC-001]"),
+            "引用行缩进必须为 4 个空格",
         )
 
     def test_list_markers_must_match_item_count(self):
         self._assert_error(
-            V2_MARKDOWN.replace("        - 提交注册。", "        1. 提交注册。"),
+            V2_MARKDOWN.replace("      - 提交注册。", "      1. 提交注册。"),
             "仅有一项时必须使用无序列表",
         )
         self._assert_error(
             V2_MARKDOWN.replace(
-                "        - 提交注册。", "        - 提交注册。\n        - 点击保存。"
+                "      - 提交注册。", "      - 提交注册。\n      - 点击保存。"
             ),
             "必须全部使用有序列表",
         )
@@ -469,10 +468,10 @@ class MarkdownV2Tests(unittest.TestCase):
 
     def test_field_item_indentation_rejects_misaligned_list_items(self):
         base = render_markdown(normalize_baseline(valid_ir()))
-        field_indent = "      - 测试步骤"
+        field_indent = "    - 测试步骤"
         for malformed, expected in (
-            ("       - 缩进不足。", "内容缩进不足"),
-            ("         - 列表项缩进错误。", "列表项缩进错误"),
+            ("     - 缩进不足。", "内容缩进不足"),
+            ("       - 列表项缩进错误。", "列表项缩进错误"),
         ):
             with self.subTest(malformed=malformed):
                 text = base.replace(field_indent, field_indent + "\n" + malformed, 1)
@@ -480,8 +479,8 @@ class MarkdownV2Tests(unittest.TestCase):
                 self.assertTrue(any(expected in error for error in errors), errors)
 
         nested = base.replace(
-            "        - 提交合法手机号。",
-            "        - 提交合法手机号。\n          - 嵌套续行子项。\n          续行补充说明。",
+            "      - 提交合法手机号。",
+            "      - 提交合法手机号。\n        - 嵌套续行子项。\n        续行补充说明。",
             1,
         )
         parsed, errors, warnings = case_baseline.parse_markdown_text(nested)
@@ -490,8 +489,8 @@ class MarkdownV2Tests(unittest.TestCase):
         self.assertTrue(any("缩进续行已合并" in warning for warning in warnings), warnings)
 
         missing_field_title = V2_MARKDOWN.replace(
-            "      > [TC-ZC-001] 追溯: TRACE-REG-001",
-            "      > [TC-ZC-001] 追溯: TRACE-REG-001\n       - 无字段标题的内容。",
+            "    > [TC-ZC-001] 追溯: TRACE-REG-001",
+            "    > [TC-ZC-001] 追溯: TRACE-REG-001\n     - 无字段标题的内容。",
             1,
         )
         _ir, errors, _warnings = case_baseline.parse_markdown_text(missing_field_title)
@@ -536,12 +535,16 @@ class MarkdownV2Tests(unittest.TestCase):
         self.assertTrue(any("用例数量声明必须位于" in error for error in errors), errors)
 
     def test_repeated_empty_tree_nodes_are_reported_by_instance_line(self):
-        for needle, duplicate, expected in (
-            ("- [ ] 注册模块", "- [ ] 注册模块\n\n", "功能模块“注册模块”下没有任何用例"),
-            ("  - [ ] 功能测试", "  - [ ] 功能测试\n\n", "测试类型“功能测试”下没有任何用例"),
+        grouped = V2_MARKDOWN.replace(
+            "  - [ ] [功能测试] 正向-提交合法注册-P0",
+            "  - [ ] 注册信息\n\n    - [ ] [功能测试] 正向-提交合法注册-P0",
+        )
+        for source, needle, duplicate, expected in (
+            (V2_MARKDOWN, "- [ ] 注册模块", "- [ ] 注册模块\n\n", "功能模块“注册模块”下没有任何用例"),
+            (grouped, "  - [ ] 注册信息", "  - [ ] 注册信息\n\n", "分组“注册信息”下没有任何用例"),
         ):
             with self.subTest(expected=expected):
-                text = V2_MARKDOWN.replace(needle, duplicate + needle, 1)
+                text = source.replace(needle, duplicate + needle, 1)
                 _ir, errors, _ = case_baseline.parse_markdown_text(text)
                 self.assertTrue(any(expected in error for error in errors), errors)
                 target_lines = [int(re.search(r"第 (\d+) 行", error).group(1)) for error in errors if expected in error]
@@ -551,14 +554,14 @@ class MarkdownV2Tests(unittest.TestCase):
         ir["cases"][0]["group"] = "示例分组"
         grouped = render_markdown(normalize_baseline(ir))
         grouped = grouped.replace(
-            "    - [ ] 示例分组", "    - [ ] 示例分组\n\n    - [ ] 示例分组", 1
+            "  - [ ] 示例分组", "  - [ ] 示例分组\n\n  - [ ] 示例分组", 1
         )
         _ir, errors, _ = case_baseline.parse_markdown_text(grouped)
         self.assertTrue(
             any("分组“示例分组”下没有任何用例" in error for error in errors), errors
         )
         populated_then_empty = render_markdown(normalize_baseline(ir)).replace(
-            "## 需求追溯", "    - [ ] 示例分组\n\n## 需求追溯", 1
+            "## 需求追溯", "  - [ ] 示例分组\n\n## 需求追溯", 1
         )
         _ir, errors, _ = case_baseline.parse_markdown_text(populated_then_empty)
         self.assertTrue(
@@ -858,7 +861,7 @@ class MarkdownV2Tests(unittest.TestCase):
             path = Path(directory) / "cases.md"
             path.write_text(
                 V2_MARKDOWN.replace(
-                    "        - 提交注册。", "        - 提交注册。\n        - 点击保存。"
+                    "      - 提交注册。", "      - 提交注册。\n      - 点击保存。"
                 ),
                 encoding="utf-8",
             )
@@ -883,8 +886,8 @@ class MarkdownV2Tests(unittest.TestCase):
             self.assertEqual(fixed.returncode, 0, fixed.stderr)
             self.assertIn("Markdown 校验通过", fixed.stdout)
             content = path.read_text(encoding="utf-8")
-            self.assertIn("        1. 提交注册。", content)
-            self.assertIn("        2. 点击保存。", content)
+            self.assertIn("      1. 提交注册。", content)
+            self.assertIn("      2. 点击保存。", content)
             self.assertEqual(
                 [item.name for item in path.parent.iterdir()], [path.name]
             )
@@ -894,7 +897,7 @@ class MarkdownV2Tests(unittest.TestCase):
             path = Path(directory) / "cases.md"
             path.write_bytes(
                 V2_MARKDOWN.replace(
-                    "        - 提交注册。", "        - 提交注册。\n        - 点击保存。"
+                    "      - 提交注册。", "      - 提交注册。\n      - 点击保存。"
                 )
                 .replace("\n", "\r\n")
                 .encode("utf-8")
@@ -903,8 +906,8 @@ class MarkdownV2Tests(unittest.TestCase):
             data = path.read_bytes()
             self.assertNotIn(b"\n", data.replace(b"\r\n", b""))
             content = data.decode("utf-8")
-            self.assertIn("        1. 提交注册。\r\n", content)
-            self.assertIn("        2. 点击保存。\r\n", content)
+            self.assertIn("      1. 提交注册。\r\n", content)
+            self.assertIn("      2. 点击保存。\r\n", content)
 
     def test_cli_missing_file(self):
         self.assertEqual(validate_markdown_main([str(ROOT / "不存在.md")]), 1)
@@ -1345,7 +1348,7 @@ class RoundTripAndSyncTests(unittest.TestCase):
     def _case_block(self, lines: list[str], marker: str) -> tuple[int, int]:
         start = next(index for index, line in enumerate(lines) if marker in line)
         while start > 0 and not re.match(
-            r"^ *- \[ \] (?:正向|反向)-.+-P[0-4]\s*$", lines[start]
+            r"^ *- \[ \] \[[^\]\r\n]+\] (?:正向|反向)-.+-P[0-4]\s*$", lines[start]
         ):
             start -= 1
         indent = len(lines[start]) - len(lines[start].lstrip())
@@ -2439,16 +2442,15 @@ class CaseBaselineTests(unittest.TestCase):
             "# 测试用例 - 2026-11-24 - [注册]\n\n"
             "> 用例数量: 用例 1 条\n\n"
             "- [ ] 注册模块\n\n"
-            "  - [ ] 功能测试\n\n"
-            "    - [ ] 正向-成功-P0\n\n"
-            "      > [TC-ZC-001] 追溯: TRACE-1\n\n"
-            "      - 前置操作\n\n"
-            "        - 用户未注册。\n\n"
-            "      - 测试步骤\n\n"
-            "        - 提交注册。\n"
+            "  - [ ] [功能测试] 正向-成功-P0\n\n"
+            "    > [TC-ZC-001] 追溯: TRACE-1\n\n"
+            "    - 前置操作\n\n"
+            "      - 用户未注册。\n\n"
+            "    - 测试步骤\n\n"
+            "      - 提交注册。\n"
             "          由脚本自动提交。\n\n"
-            "      - 预期结果\n\n"
-            "        - 注册成功。\n\n"
+            "    - 预期结果\n\n"
+            "      - 注册成功。\n\n"
             "## 需求追溯\n\n"
             "### 需求追溯表\n\n"
             "| 追溯 ID | 来源 | 定位 | 规则 | 关联用例 |\n"
@@ -2638,16 +2640,15 @@ class CaseBaselineTests(unittest.TestCase):
             "# 测试用例 - 2026-11-24 - [注册]\n\n"
             "> 用例数量: 用例 1 条\n\n"
             "- [ ] 注册模块\n\n"
-            "  - [ ] 功能测试\n\n"
-            "    - [ ] 正向-成功-P0\n\n"
-            "      > [TC-ZC-001] 追溯: TRACE-1\n\n"
-            "      - 前置操作\n\n"
-            "        - 用户未注册。\n\n"
-            "      - 测试步骤\n\n"
-            "        - 提交注册。\n"
-            "          - 补充子项说明。\n\n"
-            "      - 预期结果\n\n"
-            "        - 注册成功。\n\n"
+            "  - [ ] [功能测试] 正向-成功-P0\n\n"
+            "    > [TC-ZC-001] 追溯: TRACE-1\n\n"
+            "    - 前置操作\n\n"
+            "      - 用户未注册。\n\n"
+            "    - 测试步骤\n\n"
+            "      - 提交注册。\n"
+            "        - 补充子项说明。\n\n"
+            "    - 预期结果\n\n"
+            "      - 注册成功。\n\n"
             "## 需求追溯\n\n"
             "### 需求追溯表\n\n"
             "| 追溯 ID | 来源 | 定位 | 规则 | 关联用例 |\n"
@@ -2660,13 +2661,13 @@ class CaseBaselineTests(unittest.TestCase):
             parsed, errors, warnings = parse_markdown_to_ir(path)
         self.assertEqual(errors, [])
         self.assertEqual(parsed["cases"][0]["steps"], ["提交注册。；补充子项说明。"])
-        self.assertTrue(any("第 20 行" in warning for warning in warnings), warnings)
+        self.assertTrue(any("第 18 行" in warning for warning in warnings), warnings)
 
     def test_duplicate_field_does_not_pollute_previous_field(self):
         base = render_markdown(normalize_baseline(valid_ir()))
-        marker = "      - 预期结果"
+        marker = "    - 预期结果"
         text = base.replace(
-            marker, "      - 测试步骤\n\n        - 被吞掉的步骤。\n\n" + marker, 1
+            marker, "    - 测试步骤\n\n      - 被吞掉的步骤。\n\n" + marker, 1
         )
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "cases.md"
@@ -2878,16 +2879,17 @@ class ReviewFixTests(unittest.TestCase):
 
     def test_stray_headings_and_empty_nodes_rejected(self):
         stray = V2_MARKDOWN.replace(
-            "  - [ ] 功能测试", "## 其他说明\n\n  - [ ] 功能测试"
+            "  - [ ] [功能测试] 正向-提交合法注册-P0",
+            "## 其他说明\n\n  - [ ] [功能测试] 正向-提交合法注册-P0",
         )
         self._assert_markdown_error(stray, "任务树中不得出现标题")
         empty_nodes = V2_MARKDOWN.replace(
             "\n## 需求追溯",
-            "\n  - [ ] 回归测试\n\n- [ ] 空模块\n\n## 需求追溯",
+            "\n  - [ ] 空子模块\n\n- [ ] 空模块\n\n## 需求追溯",
         )
         errors = validate(empty_nodes)
         self.assertTrue(
-            any("测试类型“回归测试”下没有任何用例" in error for error in errors), errors
+            any("分组“空子模块”下没有任何用例" in error for error in errors), errors
         )
         self.assertTrue(
             any("功能模块“空模块”下没有任何用例" in error for error in errors), errors
@@ -2903,7 +2905,7 @@ class ReviewFixTests(unittest.TestCase):
             path = Path(directory) / "cases.md"
             path.write_text(
                 V2_MARKDOWN.replace(
-                    "        - 提交注册。", "        - 提交注册。- [ ] 反向-"
+                    "      - 提交注册。", "      - 提交注册。- [ ] 反向-"
                 ),
                 encoding="utf-8",
             )
@@ -3071,7 +3073,7 @@ class ReviewFixTests(unittest.TestCase):
 
     def test_merge_does_not_resurrect_deleted_fields(self):
         text = render_markdown(normalize_baseline(valid_ir()))
-        block = "- 后置操作\n\n        - 删除本次注册的账号。"
+        block = "- 后置操作\n\n      - 删除本次注册的账号。"
         self.assertIn(block, text)
         text = text.replace(block, "")
         with tempfile.TemporaryDirectory() as directory:
@@ -5985,6 +5987,478 @@ class StageThreeCliWriteBackTests(unittest.TestCase):
             self.assertEqual(
                 saved["traceability"]["TRACE-Q01"]["case_ids"], [" OLD-8 "]
             )
+
+
+class TreeHierarchyV3Tests(unittest.TestCase):
+    def _build_ir(self, specs: list[tuple[str, str, str, str]]) -> dict:
+        ir = valid_ir()
+        template = deepcopy(ir["cases"][0])
+        cases = []
+        for index, (module, group, case_type, title) in enumerate(specs, start=1):
+            case = deepcopy(template)
+            case.update(
+                {
+                    "id": f"TC-V3-{index:03d}",
+                    "module": module,
+                    "group": group,
+                    "type": case_type,
+                    "title": title,
+                    "polarity": "反向" if index % 2 == 0 else "正向",
+                    "priority": f"P{(index - 1) % 4}",
+                    "traceability_refs": ["TRACE-REG-001"],
+                }
+            )
+            cases.append(case)
+        ir["cases"] = cases
+        ordered = canonical_tree_order(cases)
+        ir["traceability"][0]["case_ids"] = [case["id"] for case in ordered]
+        return ir
+
+    @staticmethod
+    def _reorder_case_blocks(text: str, wanted_ids: list[str]) -> str:
+        lines = text.splitlines(keepends=True)
+        trace_index = next(
+            index for index, line in enumerate(lines) if line.startswith("## 需求追溯")
+        )
+        starts = [
+            index
+            for index, line in enumerate(lines[:trace_index])
+            if re.match(r"^\s+- \[ \] \[[^\]\r\n]+\] (?:正向|反向)-", line)
+        ]
+        blocks: dict[str, list[str]] = {}
+        for position, start in enumerate(starts):
+            end = starts[position + 1] if position + 1 < len(starts) else trace_index
+            block = lines[start:end]
+            match = next(
+                re.search(r"\[([^\]]+)\] 追溯[:：]", line)
+                for line in block
+                if "追溯" in line and re.search(r"\[([^\]]+)\] 追溯[:：]", line)
+            )
+            blocks[match.group(1)] = block
+        return "".join(lines[: starts[0]] + sum((blocks[cid] for cid in wanted_ids), []) + lines[trace_index:])
+
+    def test_canonical_order_groups_types_and_ungrouped_last(self):
+        cases = [
+            {"id": "u1", "module": "M", "group": "", "type": "功能测试"},
+            {"id": "g1s", "module": "M", "group": "G1", "type": "安全测试"},
+            {"id": "g2", "module": "M", "group": "G2", "type": "功能测试"},
+            {"id": "g1f", "module": "M", "group": "G1", "type": "功能测试"},
+            {"id": "u2", "module": "M", "group": "", "type": "回归测试"},
+            {"id": "g1r", "module": "M", "group": "G1", "type": "回归测试"},
+        ]
+        ordered = canonical_tree_order(cases)
+        self.assertEqual(
+            [case["id"] for case in ordered], ["g1f", "g1r", "g1s", "g2", "u1", "u2"]
+        )
+        normalized_cases = [
+            {"id": "a", "module": " M ", "group": "   ", "type": "功能测试"},
+            {"id": "b", "module": "M", "group": None, "type": "功能测试"},
+            {"id": "c", "module": "M", "type": "功能测试"},
+            {"id": "d", "module": "M", "group": "子模块", "type": "功能测试"},
+        ]
+        normalized_order = canonical_tree_order(normalized_cases)
+        self.assertEqual(len(normalized_order), len(normalized_cases))
+        self.assertEqual([case["id"] for case in normalized_order], ["d", "a", "b", "c"])
+
+    def test_trace_case_ids_compare_by_canonical_rank(self):
+        ir = self._build_ir(
+            [("M", "", "功能测试", "无分组"), ("M", "组A", "功能测试", "具名分组")]
+        )
+        ir["traceability"][0]["case_ids"] = ["TC-V3-001", "TC-V3-002"]
+        self.assertEqual(validate_baseline(ir), [])
+        prepared, errors = case_baseline.prepare_baseline_for_comparison(ir)
+        self.assertEqual(errors, [])
+        self.assertEqual(
+            case_baseline._sort_case_ids_by_rank(
+                ir["traceability"][0]["case_ids"],
+                {case["id"]: index for index, case in enumerate(canonical_tree_order(ir["cases"]))},
+            ),
+            ["TC-V3-002", "TC-V3-001"],
+        )
+        ir["traceability"][0]["case_ids"].pop()
+        self.assertTrue(any("关联用例与正文引用不一致" in error for error in validate_baseline(ir)))
+
+    def test_draft_trace_case_ids_compare_by_canonical_rank(self):
+        ir = self._build_ir(
+            [("M", "", "功能测试", "无分组"), ("M", "组A", "功能测试", "具名分组")]
+        )
+        ir["traceability"].append(
+            {
+                "id": "TRACE-DRAFT",
+                "source": "注册需求.md",
+                "location": "1.2 补充规则",
+                "rule": "关联案例按 canonical 树顺序处理",
+                "status": "待覆盖",
+            }
+        )
+        for case in ir["cases"]:
+            case["traceability_refs"].append("TRACE-DRAFT")
+        ir["traceability"][0]["case_ids"] = ["TC-V3-001", "TC-V3-002"]
+        prepared, errors = case_baseline.prepare_baseline_for_comparison(ir)
+        self.assertEqual(errors, [])
+        self.assertEqual(
+            prepared["traceability"][0]["case_ids"], ["TC-V3-002", "TC-V3-001"]
+        )
+
+    def test_canonical_order_is_idempotent_and_markdown_round_trips(self):
+        ir = self._build_ir(
+            [
+                ("M", "分组一", "安全测试", "同组安全"),
+                ("M", "", "回归测试", "无分组回归"),
+                ("M", "分组一", "功能测试", "同组功能"),
+                ("M", "分组二", "回归测试", "另一组回归"),
+            ]
+        )
+        ordered = canonical_tree_order(ir["cases"])
+        self.assertEqual(canonical_tree_order(ordered), ordered)
+        seed = random.Random(20261124)
+        allowed = validation_utils.ALLOWED_CASE_TYPES
+        for round_number in range(200):
+            specs = [
+                (
+                    seed.choice(("模块甲", "模块乙")),
+                    seed.choice(("", "分组一", "分组二")),
+                    seed.choice(allowed),
+                    f"场景{round_number}-{index}",
+                )
+                for index in range(4)
+            ]
+            sample = self._build_ir(specs)
+            rendered = render_markdown(normalize_baseline(sample))
+            parsed, errors, _warnings = case_baseline.parse_markdown_text(rendered)
+            self.assertEqual(errors, [], (round_number, errors))
+            self.assertEqual(
+                [case["id"] for case in canonical_tree_order(parsed["cases"])],
+                [case["id"] for case in canonical_tree_order(sample["cases"])],
+            )
+            self.assertEqual(
+                canonical_tree_order(canonical_tree_order(parsed["cases"])),
+                canonical_tree_order(parsed["cases"]),
+            )
+
+    def test_group_guards_and_special_group_round_trip(self):
+        for case_type in validation_utils.ALLOWED_CASE_TYPES:
+            ir = valid_ir()
+            ir["cases"][0]["group"] = case_type
+            for require_tree_fields in (True, False):
+                errors = validate_baseline(ir, require_tree_fields=require_tree_fields)
+                self.assertTrue(any("group 不能使用测试类型名" in error for error in errors), errors)
+        ir = valid_ir()
+        ir["cases"][0]["group"] = "安全测试管理"
+        self.assertEqual(validate_baseline(ir), [])
+        ir["cases"][0]["group"] = "[特殊] 分组"
+        self.assertTrue(any("group 不得以“[”开头" in error for error in validate_baseline(ir)))
+
+        special = self._build_ir(
+            [
+                ("M", "正向-特殊分组-P0", "功能测试", "特殊组用例甲"),
+                ("M", "反向-带空格的 分组-P2", "功能测试", "特殊组用例乙"),
+            ]
+        )
+        text = render_markdown(normalize_baseline(special))
+        parsed, errors, _warnings = case_baseline.parse_markdown_text(text)
+        self.assertEqual(errors, [])
+        self.assertEqual(validate_baseline(parsed), [])
+        self.assertEqual([case["group"] for case in parsed["cases"]], ["正向-特殊分组-P0", "反向-带空格的 分组-P2"])
+
+    def test_type_labels_parse_enum_and_title_whitespace_is_rejected(self):
+        for case_type in validation_utils.ALLOWED_CASE_TYPES:
+            ir = valid_ir()
+            ir["cases"][0]["type"] = case_type
+            text = render_markdown(normalize_baseline(ir))
+            parsed, errors, _warnings = case_baseline.parse_markdown_text(text)
+            self.assertEqual(errors, [])
+            self.assertEqual(parsed["cases"][0]["type"], case_type)
+
+        invalid = V2_MARKDOWN.replace("[功能测试] 正向-", "[冒烟测试] 正向-")
+        parsed, errors, _warnings = case_baseline.parse_markdown_text(invalid)
+        self.assertEqual(errors, [])
+        self.assertTrue(any("type 必须为" in error for error in validate_baseline(parsed)))
+        raw = valid_ir()
+        raw["cases"][0]["title"] = " 标题 "
+        self.assertTrue(any("title 不得包含首尾空白" in error for error in validate_baseline(raw)))
+        trailing = V2_MARKDOWN.replace("正向-提交合法注册-P0", "正向-提交合法注册 -P0")
+        self.assertTrue(any("用例标题不得包含首尾空白" in error for error in validate(trailing)), validate(trailing))
+
+    def test_malformed_prefix_lines_and_case_block_skip_boundary(self):
+        for malformed in (
+            "[功能测试]  正向-标题-P0",
+            "[功能测试] 正向-标题-p0",
+        ):
+            text = V2_MARKDOWN.replace(
+                "[功能测试] 正向-提交合法注册-P0", malformed
+            )
+            _ir, errors, _warnings = case_baseline.parse_markdown_text(text)
+            self.assertTrue(any("用例行格式错误" in error for error in errors), errors)
+        lines = [
+            "  - [ ] [功能测试] 破损行\n",
+            "    > [TC-BAD-001] 追溯: TRACE-REG-001\n",
+            "    - 测试步骤\n",
+            "  - [ ] [功能测试] 后续同级用例\n",
+        ]
+        self.assertEqual(case_baseline._skip_indented_block(lines, 0, 2), 3)
+
+    def test_unprefixed_case_and_overdeep_directory_errors_are_bounded(self):
+        missing_prefix = V2_MARKDOWN.replace(
+            "  - [ ] [功能测试] 正向-提交合法注册-P0",
+            "  - [ ] 注册信息\n\n    - [ ] 正向-提交合法注册-P0",
+        )
+        missing_prefix = missing_prefix.replace(
+            "    > [TC-ZC-001]", "      > [TC-ZC-001]"
+        ).replace("    - 前置操作", "      - 前置操作").replace(
+            "    - 测试步骤", "      - 测试步骤"
+        ).replace("    - 预期结果", "      - 预期结果").replace(
+            "      - 用户未注册。", "        - 用户未注册."
+        ).replace("      - 提交注册。", "        - 提交注册.").replace(
+            "      - 注册成功。", "        - 注册成功."
+        )
+        _ir, parse_errors, _warnings = case_baseline.parse_markdown_text(missing_prefix)
+        self.assertLessEqual(len(parse_errors), 2, parse_errors)
+        self.assertTrue(
+            all("前置 [测试类型]" in error or "重新生成" in error for error in parse_errors),
+            parse_errors,
+        )
+        validate_errors = validate(missing_prefix)
+        self.assertLessEqual(len(validate_errors), 2, validate_errors)
+        self.assertTrue(any("前置 [测试类型]" in error for error in validate_errors), validate_errors)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "missing-prefix.md"
+            path.write_text(missing_prefix, encoding="utf-8")
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "scripts" / "validate_markdown_lists.py"),
+                    str(path),
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                env=subprocess_env(),
+            )
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("前置 [测试类型]", result.stderr)
+        self.assertIn("重新生成", result.stderr)
+
+        overdeep = V2_MARKDOWN.replace(
+            "  - [ ] [功能测试] 正向-提交合法注册-P0",
+            "    - [ ] 非法深层目录\n\n  - [ ] [功能测试] 正向-提交合法注册-P0",
+        )
+        _ir, errors, _warnings = case_baseline.parse_markdown_text(overdeep)
+        self.assertTrue(any("目录层级仅支持 0（模块）或 2（子模块）" in error for error in errors), errors)
+
+    def test_render_bundle_and_inspect_use_canonical_tree_order(self):
+        ir = self._build_ir(
+            [
+                ("模块甲", "", "回归测试", "无分组回归"),
+                ("模块甲", "子模块甲", "安全测试", "子模块安全"),
+                ("模块甲", "子模块甲", "功能测试", "子模块功能"),
+            ]
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            baseline = folder / "ir.json"
+            markdown = folder / "cases.md"
+            excel = folder / "cases.xlsx"
+            baseline.write_text(json.dumps(ir, ensure_ascii=False), encoding="utf-8")
+            code = render_cases_main(
+                [
+                    "--baseline", str(baseline), "--markdown", str(markdown),
+                    "--excel", str(excel), "--force",
+                ]
+            )
+            self.assertEqual(code, 0)
+            self.assertEqual(
+                validate_bundle(markdown_path=markdown, excel_path=excel, baseline_path=baseline),
+                [],
+            )
+            output = io.StringIO()
+            with redirect_stdout(output):
+                inspect_code = case_baseline.main(
+                    ["inspect", "--markdown", str(markdown), "--excel", str(excel), "--merged", "--list"]
+                )
+            self.assertEqual(inspect_code, 0)
+            ids = [
+                line.split(" | ")[0]
+                for line in output.getvalue().splitlines()
+                if line.startswith("TC-V3-")
+            ]
+            self.assertEqual(ids, ["TC-V3-003", "TC-V3-002", "TC-V3-001"])
+
+    def test_baseline_markdown_order_is_relaxed_for_manual_order(self):
+        ir = self._build_ir(
+            [
+                ("M", "同组", "功能测试", "功能一"),
+                ("M", "同组", "回归测试", "回归用例"),
+                ("M", "同组", "功能测试", "功能二"),
+            ]
+        )
+        canonical = [case["id"] for case in canonical_tree_order(ir["cases"])]
+        manual = ["TC-V3-001", "TC-V3-002", "TC-V3-003"]
+        self.assertNotEqual(canonical, manual)
+        text = self._reorder_case_blocks(render_markdown(normalize_baseline(ir)), manual)
+        self.assertEqual(validate(text, ir), [])
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            markdown = folder / "manual.md"
+            baseline = folder / "ir.json"
+            markdown.write_text(text, encoding="utf-8")
+            baseline.write_text(json.dumps(ir, ensure_ascii=False), encoding="utf-8")
+            self.assertEqual(validate_bundle(markdown_path=markdown, baseline_path=baseline), [])
+            missing = deepcopy(ir)
+            missing["cases"].pop()
+            self.assertTrue(
+                any("缺少用例" in error for error in case_baseline.describe_ir_differences(ir, missing, compare_case_order=False))
+            )
+
+        scenario_b = self._build_ir(
+            [
+                ("M", "一功能", "功能测试", "功能一"),
+                ("M", "二功能", "功能测试", "功能二"),
+                ("M", "一功能", "功能测试", "功能三"),
+            ]
+        )
+        self.assertEqual(
+            [case["id"] for case in canonical_tree_order(scenario_b["cases"])],
+            ["TC-V3-001", "TC-V3-003", "TC-V3-002"],
+        )
+        self.assertEqual(
+            scenario_b["traceability"][0]["case_ids"],
+            ["TC-V3-001", "TC-V3-003", "TC-V3-002"],
+        )
+        scenario_b_rendered = render_markdown(normalize_baseline(scenario_b))
+        scenario_b_tree, scenario_b_trace = scenario_b_rendered.split(
+            "## 需求追溯", 1
+        )
+        scenario_b_starts = list(
+            re.finditer(r"(?m)^ {4}- \[ \] \[", scenario_b_tree)
+        )
+        scenario_b_blocks = {
+            re.search(r"\[(TC-V3-\d{3})\] 追溯", scenario_b_tree[start.start() :]).group(1):
+            re.sub(
+                r"(?m)^  - \[ \] (?:一功能|二功能)\n",
+                "",
+                scenario_b_tree[
+                    start.start() : (
+                        scenario_b_starts[index + 1].start()
+                        if index + 1 < len(scenario_b_starts)
+                        else len(scenario_b_tree)
+                    )
+                ],
+            )
+            for index, start in enumerate(scenario_b_starts)
+        }
+        scenario_b_prefix = scenario_b_tree[: scenario_b_tree.index("  - [ ] 一功能")]
+        scenario_b_text = (
+            scenario_b_prefix
+            + "  - [ ] 一功能\n\n"
+            + scenario_b_blocks["TC-V3-001"]
+            + "  - [ ] 二功能\n\n"
+            + scenario_b_blocks["TC-V3-002"]
+            + "  - [ ] 一功能\n\n"
+            + scenario_b_blocks["TC-V3-003"]
+            + "## 需求追溯"
+            + scenario_b_trace
+        )
+        self.assertEqual(validate(scenario_b_text, scenario_b), [])
+
+        scenario_c = self._build_ir(
+            [
+                ("M", "", "功能测试", "无分组功能"),
+                ("M", "一", "功能测试", "有分组功能"),
+            ]
+        )
+        self.assertEqual(
+            [case["id"] for case in canonical_tree_order(scenario_c["cases"])],
+            ["TC-V3-002", "TC-V3-001"],
+        )
+        self.assertEqual(
+            scenario_c["traceability"][0]["case_ids"],
+            ["TC-V3-002", "TC-V3-001"],
+        )
+        scenario_c_rendered = render_markdown(normalize_baseline(scenario_c))
+        scenario_c_tree, scenario_c_trace = scenario_c_rendered.split(
+            "## 需求追溯", 1
+        )
+        scenario_c_starts = list(re.finditer(r"(?m)^\s+- \[ \] \[", scenario_c_tree))
+        scenario_c_blocks = {
+            re.search(r"\[(TC-V3-\d{3})\] 追溯", scenario_c_tree[start.start() :]).group(1):
+            re.sub(
+                r"(?m)^  - \[ \] 一\n",
+                "",
+                scenario_c_tree[
+                    start.start() : (
+                        scenario_c_starts[index + 1].start()
+                        if index + 1 < len(scenario_c_starts)
+                        else len(scenario_c_tree)
+                    )
+                ],
+            )
+            for index, start in enumerate(scenario_c_starts)
+        }
+        scenario_c_prefix = scenario_c_tree[: scenario_c_tree.index("  - [ ] 一")]
+        scenario_c_text = (
+            scenario_c_prefix
+            + scenario_c_blocks["TC-V3-001"]
+            + "  - [ ] 一\n\n"
+            + scenario_c_blocks["TC-V3-002"]
+            + "## 需求追溯"
+            + scenario_c_trace
+        )
+        self.assertEqual(validate(scenario_c_text, scenario_c), [])
+
+    def test_markdown_excel_order_gate_and_ungrouped_trace_rank(self):
+        ir = self._build_ir(
+            [
+                ("M", "同组", "功能测试", "功能一"),
+                ("M", "同组", "回归测试", "回归用例"),
+                ("M", "同组", "功能测试", "功能二"),
+            ]
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            baseline = folder / "ir.json"
+            markdown = folder / "cases.md"
+            excel = folder / "cases.xlsx"
+            baseline.write_text(json.dumps(ir, ensure_ascii=False), encoding="utf-8")
+            self.assertEqual(
+                render_cases_main(["--baseline", str(baseline), "--markdown", str(markdown), "--excel", str(excel), "--force"]),
+                0,
+            )
+            manual = self._reorder_case_blocks(
+                markdown.read_text(encoding="utf-8"), ["TC-V3-001", "TC-V3-002", "TC-V3-003"]
+            )
+            markdown.write_text(manual, encoding="utf-8")
+            errors = validate_bundle(markdown_path=markdown, excel_path=excel, baseline_path=baseline)
+            self.assertTrue(any("用例顺序不一致" in error for error in errors), errors)
+            _merged, merge_errors, _warnings = merge_artifacts_to_ir(
+                md_path=markdown, excel_path=excel, require_consistency=True
+            )
+            self.assertTrue(any("用例顺序不一致" in error for error in merge_errors), merge_errors)
+
+        ungrouped = self._build_ir(
+            [
+                ("M", "", "功能测试", "无分组功能一"),
+                ("M", "", "回归测试", "无分组回归"),
+                ("M", "", "功能测试", "无分组功能二"),
+            ]
+        )
+        ungrouped["traceability"][0]["case_ids"] = [
+            case["id"] for case in reversed(canonical_tree_order(ungrouped["cases"]))
+        ]
+        self.assertEqual(validate_baseline(ungrouped), [])
+        prepared, errors = case_baseline.prepare_baseline_for_comparison(ungrouped)
+        self.assertEqual(errors, [])
+        with tempfile.TemporaryDirectory() as directory:
+            excel_path = Path(directory) / "cases.xlsx"
+            save_workbook_atomic(build_workbook_from_ir(prepared), excel_path)
+            excel_ir, excel_errors, _warnings = parse_excel_to_ir(excel_path)
+        self.assertEqual(excel_errors, [])
+        self.assertEqual(
+            case_baseline.describe_ir_differences(
+                prepared, excel_ir, include_tree_fields=False
+            ),
+            [],
+        )
 
 
 if __name__ == "__main__":

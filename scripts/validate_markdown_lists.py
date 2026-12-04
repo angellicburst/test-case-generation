@@ -107,6 +107,7 @@ def validate(text: str, baseline: dict[str, Any] | None = None) -> list[str]:
                     "基线 IR",
                     "Markdown",
                     include_design_method=False,
+                    compare_case_order=False,
                 )
             )
     return list(dict.fromkeys(errors))
