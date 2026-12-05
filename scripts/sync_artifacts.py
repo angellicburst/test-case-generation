@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Sync an edited Markdown document back to Markdown and Excel atomically."""
+"""Sync an edited Markdown document to Markdown, Excel and/or XMind atomically."""
 
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ from case_baseline import (
 )
 from create_excel_cases import build_workbook_from_ir, save_workbook_atomic
 from render_markdown_cases import render_markdown
+from render_xmind_cases import build_xmind_bytes, save_xmind_atomic
 from traceability_matrix import sync_traceability_from_cases
 from validate_traceability_bundle import summarize, validate_bundle
 from validation_utils import (
@@ -44,12 +45,15 @@ def prepare_sync_ir(
     id_prefix: str | None = None,
     default_design_method: str | None = None,
     sheet_name: str = "测试用例",
+    xmind_path: Path | None = None,
 ) -> tuple[dict[str, Any], list[str], list[str]]:
     """Merge the artifacts and settle IDs, traceability links and design methods."""
     excel_exists = excel_path is not None and excel_path.is_file()
+    xmind_exists = xmind_path is not None and xmind_path.is_file()
     ir, errors, warnings = merge_artifacts_to_ir(
         md_path=markdown_path,
         excel_path=excel_path if excel_exists else None,
+        xmind_path=xmind_path if xmind_exists else None,
         primary="markdown",
         sheet_name=sheet_name,
         allow_unassigned_ids=assign_ids,
@@ -57,7 +61,16 @@ def prepare_sync_ir(
     )
     if errors:
         return {}, errors, warnings
-    if not excel_exists:
+    if excel_path is None:
+        # AUD-34-3: XMind (like Markdown) does not require design_method, so the
+        # Markdown-parse hint about merging from Excel is misleading here.
+        # render_cases.py --xmind never emits it either; keep both paths aligned.
+        warnings = [
+            warning
+            for warning in warnings
+            if "design_method" not in warning
+        ]
+    if not excel_exists and not xmind_exists:
         ir["meta"]["coverage"] = ""
         ir["meta"]["notes"] = ""
 
@@ -123,20 +136,25 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--from-markdown", required=True, help="人工编辑后的 Markdown 文件")
     parser.add_argument("--excel", help="既有或待生成的 Excel 文件")
+    parser.add_argument("--xmind", help="既有或待生成的 XMind (.xmind) 文件")
     parser.add_argument("--assign-ids", action="store_true", help="为新增用例补号")
     parser.add_argument("--renumber", action="store_true", help="首轮对外汇报前或用户明确要求定稿/重排时重排全部用例 ID")
     parser.add_argument("--id-prefix", help="补号或重排使用的需求简写前缀")
     parser.add_argument("--default-design-method", help="回填缺失设计方法时使用的默认值")
-    parser.add_argument("--sheet-name", default="测试用例", help="主工作表名称")
+    parser.add_argument("--sheet-name", default="测试用例", help="主工作表/主画布名称")
     args = parser.parse_args(argv)
 
     markdown_path = Path(args.from_markdown).expanduser().resolve()
     excel_path = Path(args.excel).expanduser().resolve() if args.excel else None
+    xmind_path = Path(args.xmind).expanduser().resolve() if args.xmind else None
     if not markdown_path.is_file():
         print(f"Markdown 文件不存在: {markdown_path}", file=sys.stderr)
         return 1
     if excel_path is not None and excel_path.exists() and excel_path.is_dir():
         print(f"Excel 路径必须是文件路径: {excel_path}", file=sys.stderr)
+        return 1
+    if xmind_path is not None and xmind_path.exists() and xmind_path.is_dir():
+        print(f"XMind 路径必须是文件路径: {xmind_path}", file=sys.stderr)
         return 1
 
     ir, errors, warnings = prepare_sync_ir(
@@ -147,23 +165,27 @@ def main(argv: list[str] | None = None) -> int:
         id_prefix=args.id_prefix,
         default_design_method=args.default_design_method,
         sheet_name=args.sheet_name,
+        xmind_path=xmind_path,
     )
     if errors:
         print("同步失败，未写出任何文件:", file=sys.stderr)
         for error in errors:
             print(f"- {error}", file=sys.stderr)
         return 1
-    if excel_path is None or not excel_path.is_file():
+    if (excel_path is None or not excel_path.is_file()) and (xmind_path is None or not xmind_path.is_file()):
         ir["meta"]["sheet_name"] = args.sheet_name
 
     staged: list[tuple[Path, Path]] = []
     staged_markdown: Path | None = None
     staged_excel: Path | None = None
+    staged_xmind: Path | None = None
     sheet_name = ir["meta"]["sheet_name"]
     try:
         markdown_path.parent.mkdir(parents=True, exist_ok=True)
         if excel_path is not None:
             excel_path.parent.mkdir(parents=True, exist_ok=True)
+        if xmind_path is not None:
+            xmind_path.parent.mkdir(parents=True, exist_ok=True)
         temp = sibling_temp_path(markdown_path)
         write_text_atomic(temp, render_markdown(ir))
         staged.append((markdown_path, temp))
@@ -174,6 +196,11 @@ def main(argv: list[str] | None = None) -> int:
             save_workbook_atomic(build_workbook_from_ir(ir), temp)
             staged.append((excel_path, temp))
             staged_excel = temp
+        if xmind_path is not None:
+            temp = sibling_temp_path(xmind_path)
+            save_xmind_atomic(build_xmind_bytes(ir, sheet_name=sheet_name), temp)
+            staged.append((xmind_path, temp))
+            staged_xmind = temp
     except (OSError, RuntimeError, ValueError) as exc:
         for _target, temp in staged:
             try:
@@ -186,6 +213,7 @@ def main(argv: list[str] | None = None) -> int:
     bundle_errors = validate_bundle(
         markdown_path=staged_markdown,
         excel_path=staged_excel,
+        xmind_path=staged_xmind,
         sheet_name=sheet_name,
     )
     if bundle_errors:
@@ -221,7 +249,7 @@ def main(argv: list[str] | None = None) -> int:
     for warning in warnings:
         print(f"提示：{warning}", file=sys.stderr)
     cases, covered, pending = summarize(ir)
-    outputs = "、".join(str(path) for path in (markdown_path, excel_path) if path)
+    outputs = "、".join(str(path) for path in (markdown_path, excel_path, xmind_path) if path)
     print(
         f"同步完成 {outputs}：共 {cases} 条用例，"
         f"已覆盖追溯 {covered} 条，待确认 {pending} 条。"
