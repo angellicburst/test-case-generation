@@ -14,7 +14,7 @@
       "location": "2.1 示例模块功能",
       "rule": "输入有效参数后创建成功",
       "status": "已覆盖",
-      "case_ids": ["TC-SLXQ-001", "TC-SLXQ-002"]
+      "case_ids": ["TC-SLXQ-001"]
     },
     {
       "id": "TRACE-EXAMPLE-003",
@@ -65,7 +65,7 @@
       "steps": ["将名称字段留空", "点击保存"],
       "expected_results": ["提示名称不能为空", "记录未创建"],
       "post_operations": [],
-      "traceability_refs": ["TRACE-EXAMPLE-001", "TRACE-EXAMPLE-003"]
+      "traceability_refs": ["TRACE-EXAMPLE-003"]
     }
   ]
 }

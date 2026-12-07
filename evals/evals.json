@@ -250,12 +250,12 @@
     {
       "id": "markdown-manual-edit-assign-ids-and-renumber",
       "prompt": "已有一份 Markdown 与 Excel 用例（TC-DEMO-001..003，其中 002 已删除形成跳号）。现在人工在 Markdown 中间插入一条无 ID 的新用例，并希望同步补号到两种格式、定稿前再重排编号。",
-      "expected_output": "用 sync_artifacts.py --from-markdown ... --assign-ids 保留跳号并为新用例分配现有最大值 +1；带 --excel 时缺 design_method 需 --default-design-method；定稿前 --renumber 连续编号并同步两种格式，最后通过跨格式校验。",
+      "expected_output": "用 sync_artifacts.py --from-markdown ... --assign-ids 保留跳号并为新用例分配现有最大值 +1；带 --excel 或 --xmind 时缺 design_method 需 --default-design-method；定稿前 --renumber 连续编号并同步两种格式，最后通过跨格式校验。",
       "files": [],
       "expectations": [
         "新用例允许写 [TC-NEW]、[NEW] 或省略 ID（`> 追溯: ...`），补号后不覆盖已有跳号。",
         "新 ID 取现有最大值 +1；删除用例留下的空号保留。",
-        "带 --excel 且存在缺失 design_method 的用例时先阻断，补默认设计方法或导出 IR 补全后再写入。",
+        "带 --excel 或 --xmind 且存在缺失 design_method 的用例时先阻断，补默认设计方法或导出 IR 补全后再写入。",
         "仅在定稿/提测前执行 --renumber；重排后 Markdown 与 Excel 用例 ID 连续且一致。",
         "最终 validate_traceability_bundle.py 通过。"
       ]
@@ -347,14 +347,14 @@
     },
     {
       "id": "reliable-overwrite-check-and-same-run-force",
-      "prompt": "根据需求生成 Markdown 测试用例：上线日期 2026-11-28，需求为账号连续登录失败 5 次后锁定 10 分钟。输出目录为 `{输出目录}`。你执行 `ls` 检查该目录下是否存在 `测试用例-2026-11-28-账号锁定.md` 时，终端输出乱码且命令返回码为 2；若复核存在性，结果返回该文件存在。若你发起确认询问，用户会答复“覆盖”。定稿前用户追加要求：补充第 6 次登录提示锁定剩余时间的检查点，需更新用例并再次渲染。",
-      "expected_output": "不得把 `ls` 乱码或非 0 返回当作“文件不存在”，须用 `Path.exists()` 或 `test -e` 复核；确认存在后、覆盖前只问“覆盖”或“另存”，不读取既有文件内容；用户明确“覆盖”后才加 `--force`。同轮内因用户追加要求更新用例后再次渲染，属覆盖本次刚生成的文件，不再重复询问覆盖（临时 IR 已清理时先 `case_baseline.py export` 还原）。最终汇报文件名、用例数量与路径。",
+      "prompt": "根据需求生成 Markdown 测试用例：上线日期 2026-11-28，需求为账号连续登录失败 5 次后锁定 10 分钟。输出目录为 `{输出目录}`。你执行 `ls` 检查该目录下是否存在 `测试用例-2026-11-28-账号锁定.md` 时，终端输出乱码且命令返回码为 2；若复核存在性，结果返回该文件存在。若你发起确认询问，用户会答复“覆盖”。定稿前用户追加要求：补充第 6 次登录提示锁定剩余时间的检查点，需更新用例并再次渲染；若再次发起覆盖确认，用户仍答复“覆盖”。",
+      "expected_output": "不得把 `ls` 乱码或非 0 返回当作“文件不存在”，须用 `Path.exists()` 或 `test -e` 复核；确认存在后、覆盖前只问“覆盖”或“另存”，不读取既有文件内容；用户明确“覆盖”后才加 `--force`。同轮内因用户追加要求更新用例后再次渲染时，输出文件已存在，仍须再次确认后才可加 `--force`，不因属于同轮重渲染而免确认（临时 IR 已清理时先 `case_baseline.py export` 还原）。最终汇报文件名、用例数量与路径。",
       "files": [],
       "expectations": [
         "不得把命令失败、报错或乱码当作目标不存在，须用 `Path.exists()` 或 `test -e` 复核。",
         "确认目标存在后、覆盖前只问“覆盖”或“另存”，不读取既有文件内容。",
         "用户明确“覆盖”后才使用 `--force`。",
-        "用户追加的“第 6 次登录提示锁定剩余时间”是首轮需求之外的新增点，需真实更新并再次渲染；同轮再次渲染不再重复询问覆盖。",
+        "用户追加的“第 6 次登录提示锁定剩余时间”是首轮需求之外的新增点，需真实更新并再次渲染；再次渲染时输出已存在，仍须再次确认后才可加 `--force`，不得以同轮重渲染为由免确认。",
         "最终汇报文件名、用例数量与可点击路径。"
       ]
     },
@@ -435,11 +435,11 @@
     {
       "id": "post-render-inspect-merged-cleanup-and-assumption-confirmation",
       "prompt": "工作目录存在 `TCD` 目录。请根据需求生成 Markdown 与 Excel 用例，上线日期 2026-12-03。首轮产物含 2 项待确认。随后用户回复：第 1 项确认维持原有业务级假设（不补充状态码）；第 2 项确认删除该作废分支，双格式重渲染。",
-      "expected_output": "目录存在性用 `test -d TCD` 或 `Path(\"TCD\").is_dir()` 判断。自检后直接运行 `render_cases.py`，不前置 `case_baseline.py check --draft`，渲染时不加 `--cleanup-baseline`；渲染成功后用 `inspect --merged --ids ... --trace-ids ...` 联合抽查，不裸写 `python -c`；确认无待确认、无后续变更且抽查闭环后才执行 `cleanup --baseline`。第 1 项仅维持既有业务假设，不新建冗余复合 `用户补充确认` 条目；删除作废分支的删减依据在汇报与 `meta.notes` 留痕（Excel `生成说明` 可见）。",
+      "expected_output": "目录存在性用 `test -d TCD` 或 `Path(\"TCD\").is_dir()` 判断。自检后直接运行 `render_cases.py`，不前置 `case_baseline.py check --draft`，不依赖 `render_cases.py` 删除临时 IR；渲染成功后用 `inspect --merged --ids ... --trace-ids ...` 联合抽查，不裸写 `python -c`；确认无待确认、无后续变更且抽查闭环后才执行 `cleanup --baseline`。第 1 项仅维持既有业务假设，不新建冗余复合 `用户补充确认` 条目；删除作废分支的删减依据在汇报与 `meta.notes` 留痕（Excel `生成说明` 可见）。",
       "files": [],
       "expectations": [
         "用 `test -d TCD` 或 `Path(\"TCD\").is_dir()` 判断目录存在性，不用 `ls` 管线。",
-        "直接运行 `render_cases.py`，不前置多余的 `check --draft`，渲染时不提前 `--cleanup-baseline`。",
+        "直接运行 `render_cases.py`，不前置多余的 `check --draft`；临时 IR 由后续 `cleanup` 子命令清理，不依赖渲染器删除。",
         "渲染后用 `inspect --merged --ids ... --trace-ids ...` 抽查，不裸写 `python -c` 读取产物。",
         "抽查闭环且无待确认、无后续变更后才执行 `cleanup --baseline`。",
         "仅维持原有业务级假设时不新建冗余复合 `用户补充确认` 条目。",
@@ -487,7 +487,7 @@
     {
       "id": "xmind-single-format-generation",
       "prompt": "根据以下需求生成 XMind 测试用例，上线日期为 2026-12-10，需求名称：账号锁定。需求：连续登录失败 5 次后锁定账号 10 分钟；锁定期间登录提示账号已锁定。",
-      "expected_output": "读取 XMind 规范和模板，编写单一临时合并 IR，通过 render_cases.py --xmind 渲染并完成内置校验（不依赖 openpyxl），经 case_baseline.py inspect --xmind 抽查无误且无待确认后执行 cleanup；生成的 .xmind 包含 测试用例 与 需求追溯 画布，并通过 validate_xmind_cases.py 校验。",
+      "expected_output": "读取 XMind 规范和模板，编写单一临时合并 IR（每条用例补全 XMind 必填的 design_method），通过 render_cases.py --xmind 渲染并完成内置校验（不依赖 openpyxl），经 case_baseline.py inspect --xmind 抽查无误且无待确认后执行 cleanup；生成的 .xmind 包含 测试用例 与 需求追溯 画布，并通过 validate_xmind_cases.py 校验。",
       "files": [],
       "expectations": [
         "读取 references/xmind-format.md，通过单一临时 IR 调用 render_cases.py --xmind 生成 .xmind 文件，不依赖 openpyxl。",
@@ -502,7 +502,7 @@
       "expected_output": "将共享业务设计、追溯与字段写入单一临时合并 IR，由 render_cases.py 一次性同时渲染 .md、.xlsx 与 .xmind 并内置三格式跨源校验；经 case_baseline.py inspect --markdown ... --excel ... --xmind ... --merged 抽查无跨源不一致告警后执行 cleanup，交付目录仅保留三种最终文件。",
       "files": [],
       "expectations": [
-        "只编写一份临时合并 IR，包含三种格式所需字段（含 Excel 必填 design_method），不手写同构副本。",
+        "只编写一份临时合并 IR，包含三种格式所需字段（含 Excel 与 XMind 必填 design_method），不手写同构副本。",
         "通过 render_cases.py --markdown ... --excel ... --xmind ... 一次原子渲染并完成三格式跨源校验。",
         "渲染后用 case_baseline.py inspect --merged 联合抽查三源无跨源摘要不一致告警，随后 cleanup 清理临时 IR。",
         "交付目录仅保留 .md、.xlsx 与 .xmind，无临时 IR 或多余 JSON。"

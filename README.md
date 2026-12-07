@@ -25,7 +25,7 @@
 | XMind | `测试用例-{上线日期}-{需求名称}.xmind` | 现代 XMind 多画布逻辑图：测试用例、需求追溯及条件待确认项 |
 | Excel | `测试用例-{上线日期}-{需求名称}.xlsx` | 11 列用例表 + `生成说明` + `需求追溯`，有待确认项时增加 `待确认项` 工作表 |
 
-用户未指定格式时默认 Markdown。输出路径优先级：用户指定目录或完整文件名 → 项目已有 `TCD/{上线日期}/{格式}/` 约定 → 询问用户。`{格式}` 取 `Markdown`、`Excel` 或 `XMind`。`{上线日期}` 为 `YYYY-MM-DD`；用户确认不使用具体日期时写 `未指定日期`。
+用户未指定格式时默认 Markdown。输出路径优先级：用户指定目录或完整文件名 → 项目已有 `TCD/{上线日期}/{格式}/` 约定 → 询问用户。`{格式}` 取 `Markdown`、`Excel` 或 `Xmind`（目录名统一为 `Xmind`，正文术语仍写 XMind）。`{上线日期}` 为 `YYYY-MM-DD`；用户确认不使用具体日期时写 `未指定日期`。
 
 **交付目录只保留最终的 `.md` / `.xlsx` / `.xmind`**：追溯与待确认数据已内嵌在各格式中，不再生成矩阵 JSON 或临时 IR；产物无未解决的 `待确认` 且汇报中无待裁决后续变更时，用 `case_baseline.py cleanup --baseline "<ir.json>"` 在 `inspect` 抽查闭环后清理；仍有待确认或待裁决项时保留 IR 至确认完成。
 
@@ -95,7 +95,7 @@ python "{本目录}/scripts/case_baseline.py" inspect --markdown "<输出.md>" -
 python "{本目录}/scripts/case_baseline.py" cleanup --baseline "<ir.json>"
 ```
 
-日常出稿推荐用上面的 `cleanup` 子命令；`render_cases.py --cleanup-baseline` 会在渲染后立即删除 IR，若随后的 `inspect` 发现问题将无法直接改 IR 重渲染。
+日常出稿推荐用上面的 `cleanup` 子命令；`render_cases.py` 不负责删除临时 IR，先 `inspect` 再清理，避免误删仍需修改的 IR。
 
 从现有产物导出 IR 以便维护：
 
@@ -118,20 +118,25 @@ python "{本目录}/scripts/case_baseline.py" inspect --excel "<文件.xlsx>" [-
 python "{本目录}/scripts/case_baseline.py" inspect --markdown "<文件.md>" --trace-ids TRACE-XXX-001,TRACE-XXX-002
 python "{本目录}/scripts/case_baseline.py" inspect --markdown "<文件.md>" --excel "<文件.xlsx>" [--sheet-name "测试用例"] --merged --ids TC-XXX-001 --trace-ids TRACE-XXX-001
 python "{本目录}/scripts/case_baseline.py" inspect --markdown "<文件.md>" --excel "<文件.xlsx>" --xmind "<文件.xmind>" [--sheet-name "测试用例"] --merged --list
+python "{本目录}/scripts/case_baseline.py" inspect --markdown "<文件.md>" --excel "<文件.xlsx>" --merged --search "旧口径关键词"
+python "{本目录}/scripts/case_baseline.py" inspect --markdown "<文件.md>" --excel "<文件.xlsx>" --merged --placeholders
 ```
 
-`--ids` 明细含模块、分组、极性及前置操作、测试数据、测试步骤、预期结果与后置操作；Excel 单源遇到缺少分组或极性时会附提示。`--trace-ids` 明细含状态、来源、定位，已覆盖条目附规则与关联用例，待确认条目附未明确项、当前测试假设与确认问题。`--list` 在摘要后、明细前追加 `=== 用例目录 ===`（`ID | 模块 | 类型 | 优先级 | 标题`）与 `=== 追溯目录 ===`（`追溯 ID | 状态 | 关联用例`），一次核对全量 ID↔标题映射；Baseline IR 单源按渲染树序输出，追溯条目缺 `case_ids` 时按用例引用反推。摘要含 `补充说明`（Excel `生成说明` 的补充说明，用于核验删减留痕），待确认条目以单行四元组展示 `来源｜定位 / 未明确 / 假设 / 问题`。
+`--ids` 明细含模块、分组、极性及前置操作、测试数据、测试步骤、预期结果与后置操作；Excel 单源遇到缺少分组或极性时会附提示。`--trace-ids` 明细含状态、来源、定位，已覆盖条目附规则与关联用例，待确认条目附未明确项、当前测试假设与确认问题。`--list` 在摘要后、明细前追加 `=== 用例目录 ===`（`ID | 模块 | 类型 | 优先级 | 标题`）与 `=== 追溯目录 ===`（`追溯 ID | 状态 | 关联用例`），一次核对全量 ID↔标题映射；Baseline IR 单源按渲染树序输出，追溯条目缺 `case_ids` 时按用例引用反推。`--search` 在所选源（含 `--merged` 合并结果）中按用例字段搜索并打印命中 ID 与命中字段，是旧口径全局回扫的首选；`--placeholders` 列出占位 ID 及含 `[待确认]`/待补充/TODO/TBD 的字段。摘要含 `补充说明`（Excel `生成说明` 的补充说明，用于核验删减留痕），待确认条目以单行四元组展示 `来源｜定位 / 未明确 / 假设 / 问题`；有结构或均衡告警（同名分组、占位词、步骤数 >7、P0/P4 失衡）时另行输出 `提示：`。
 
 Markdown 不含覆盖范围、补充说明与设计方法字段：`--markdown` 单源摘要的这两行显示“以 Excel 生成说明为准”，用例明细的设计方法显示“Markdown 不含设计方法（以 Excel 为准）”。Excel 通过 C 列 `[{模块}] {用例标题}` 承载模块，`inspect --excel [--list]` 直接按模块统计并展示模块列。
 
 `--merged` 把多源合并成一份摘要（`Markdown > Excel > XMind > Baseline IR` 顺延取首个有效值，Markdown 不承载的覆盖范围/补充说明自动落到 Excel 或 IR），`--ids`/`--trace-ids` 明细也只输出一份；各源的需求名称、上线日期、用例总数、用例 ID、已覆盖数或待确认数不一致时输出 `警告：跨源摘要不一致（...）`。多格式交付推荐用它一次看全，避免只跑单源漏检 Excel。
 
-人工改完 Markdown 后补号、同步 Excel 和/或 XMind（存在缺失设计方法的用例时需提供，如新增用例或首次由 Markdown 生成 Excel）：
+人工改完 Markdown 后补号、同步 Excel 和/或 XMind（生成 Excel 或 XMind 时，缺失设计方法的用例必须提供，如新增用例或首次由 Markdown 生成 Excel/XMind）：
 
 ```bash
 python "{本目录}/scripts/sync_artifacts.py" --from-markdown "<文件.md>" --excel "<文件.xlsx>" [--sheet-name "测试用例"] --assign-ids [--id-prefix ...] --default-design-method "等价类划分"
+python "{本目录}/scripts/sync_artifacts.py" --from-markdown "<文件.md>" --excel "<文件.xlsx>" [--update-meta]
 python "{本目录}/scripts/sync_artifacts.py" --from-markdown "<文件.md>" --renumber [--id-prefix ...]
 ```
+
+同步时若 Markdown 主源的元数据（需求名称、上线日期）与既有 Excel/XMind 不一致，脚本默认拒绝；确认以 Markdown 为准后显式追加 `--update-meta`，脚本会逐项打印 `旧值 -> 新值`；覆盖范围/补充说明由辅源回填，表名按「显式 --sheet-name > 主源非默认 > 辅源非默认 > 默认“测试用例”」解析，均不受 `--update-meta` 影响。
 
 从临时 IR 补号或重排（写回该 IR）：
 
@@ -146,13 +151,14 @@ python "{本目录}/scripts/case_baseline.py" renumber --baseline "<ir.json>" [-
 
 ```bash
 python "{本目录}/scripts/validate_markdown_lists.py" "<文件.md>" [--baseline "<ir.json>"] [--fix]
-python "{本目录}/scripts/validate_excel_cases.py" "<文件.xlsx>" [--sheet-name "测试用例"]
+python "{本目录}/scripts/validate_excel_cases.py" "<文件.xlsx>" [--sheet-name "测试用例"] [--baseline "<ir.json>"]
+python "{本目录}/scripts/validate_xmind_cases.py" "<文件.xmind>" [--sheet-name "测试用例"] [--baseline "<ir.json>"]
 python "{本目录}/scripts/validate_traceability_bundle.py" --markdown "<文件.md>" --excel "<文件.xlsx>" [--xmind "<文件.xmind>"] [--baseline "<ir.json>"] [--sheet-name "测试用例"] [--coverage-only]
 ```
 
-Markdown 与 `--baseline` 比对校验用例集合、逐条内容与追溯一致性；用例行序由 `render_cases.py` / `sync_artifacts.py` 统一生成，无需人工对齐；Excel 与 Markdown 的行序由 `validate_traceability_bundle.py` 交叉校验一致；涉及 XMind 时同样检查三格式顺序与树结构。
+Markdown 与 `--baseline` 比对校验用例集合、逐条内容与追溯一致性；Excel 与 `--baseline` 在结构校验之外比对用例集合、逐条内容（含 `design_method`）、用例顺序及 `coverage`/`notes`；用例行序由 `render_cases.py` / `sync_artifacts.py` 统一生成，无需人工对齐；Excel 与 Markdown 的行序由 `validate_traceability_bundle.py` 交叉校验一致；涉及 XMind 时同样检查三格式顺序与树结构。
 
-`render_cases.py` 与 `sync_artifacts.py` 都会先渲染到临时文件、全量校验，再备份并原子替换；任一写入失败会回滚并提示文件占用。渲染成功后会以 `提示：` 前缀向 `stderr` 输出非阻断结构警告（如 `post_operations`/`test_data` 仅填 `无`/`暂无`/`N/A` 占位词、模块与分组同名），这些不阻断出稿，按提示留空数组 `[]` 或删除冗余分组即可。`render_cases.py` 检测到输出已存在时默认拒绝覆盖，任务开始前已存在的文件须用户确认后追加 `--force`；同一轮内覆盖本次刚生成的文件无需重复确认。`sync_artifacts.py` 属维护模式，用户提出更新即授权覆盖指定文件。
+`render_cases.py` 与 `sync_artifacts.py` 都会先渲染到临时文件、全量校验，再备份并原子替换；任一写入失败会回滚并提示文件占用。渲染成功后会以 `提示：` 前缀向 `stderr` 输出非阻断结构警告（如 `post_operations`/`test_data` 仅填 `无`/`暂无`/`N/A` 占位词、模块与分组同名），这些不阻断出稿，按提示留空数组 `[]` 或删除冗余分组即可。`render_cases.py` 检测到输出文件已存在时默认拒绝覆盖，一律须经用户确认后追加 `--force`，不设同轮重渲染或来源豁免；`sync_artifacts.py` 属维护模式，用户提出更新即授权覆盖指定文件。
 
 **Excel 或 XMind 被占用时**：脚本会提示“文件被占用”并回滚，临时 IR 保留在原处。关闭 Excel/WPS/XMind 后原样重跑同一条命令即可，不要改成只写 Markdown 或另存候选文件——那会让目标格式不同步。只读文件与目录权限不足会分别提示“文件不可写”与“输出目录不可写”。
 
@@ -170,11 +176,11 @@ Markdown 与 `--baseline` 比对校验用例集合、逐条内容与追溯一致
 ## 关键规则速览
 
 - 通用设计规则（功能点拆分、测试类型、优先级、边界、断言、数据隔离、ID 稳定、待确认收敛等）见 [测试规则](references/test-rules.md)。
-- Markdown：`- [ ]` 任务树；用例行写 `[{测试类型}] {正向|反向}-{标题}-{P0..P4}`，层级为模块 → 可选子模块 → 用例；下一行是 `> [TC-ID] 追溯: TRACE-ID`；5 个内容字段按 前置操作 → 测试数据 → 测试步骤 → 预期结果 → 后置操作 排列；文末 `## 需求追溯` / `### 需求追溯表`，有待确认项时增加 `### 待确认项`。详见 [Markdown 规范](references/markdown-format.md)。
-- XMind：现代 `.xmind` 多画布逻辑图；主画布树为模块 → 可选子模块 → 用例，`labels[0]` 保存测试类型；包含需求追溯和条件待确认项画布。详见 [XMind 规范](references/xmind-format.md)。
-- Excel：11 列固定表头（追溯 ID、用例 ID、用例标题、用例类型、设计方法、优先级、前置操作、测试数据、测试步骤、预期结果、后置操作），C 列用 `[{模块}] {用例标题}` 格式承载模块；`测试用例` / `生成说明` / `需求追溯` 三个工作表，有待确认项时增加 `待确认项`；仅纯文本，不含公式。详见 [Excel 规范](references/excel-format.md)。
+- Markdown：`- [ ]` 任务树；用例行写 `[{测试类型}] {正向|反向}-{标题}-{P0..P4}`，标题不得以任意 `[...]` 开头，层级为模块 → 可选子模块（具名在前）→ 用例（无分组用例置末）；下一行是 `> [TC-ID] 追溯: TRACE-ID`；5 个内容字段按 前置操作 → 测试数据 → 测试步骤 → 预期结果 → 后置操作 排列；文末 `## 需求追溯` / `### 需求追溯表`，有待确认项时增加 `### 待确认项`；`design_method` 仅 Markdown 可选。详见 [Markdown 规范](references/markdown-format.md)。
+- XMind：现代 `.xmind` 多画布逻辑图；主画布树为模块 → 可选子模块（具名在前）→ 用例（无分组用例置末），用例节点固定 4 个标签 `[测试类型, 优先级, 设计方法, 追溯: ...]`，`design_method` 必填；包含需求追溯和条件待确认项画布。详见 [XMind 规范](references/xmind-format.md)。
+- Excel：11 列固定表头（追溯 ID、用例 ID、用例标题、用例类型、设计方法、优先级、前置操作、测试数据、测试步骤、预期结果、后置操作），C 列用 `[{模块}] {用例标题}` 格式承载模块，`design_method` 必填；`测试用例` / `生成说明` / `需求追溯` 三个工作表，有待确认项时增加 `待确认项`；`用例数量` 为纯文本非负整数字符串；仅纯文本，不含公式。详见 [Excel 规范](references/excel-format.md)。
 - 用例 ID 为 `TC-{需求简写}-{3 位流水号}`，是永久主键：删除可跳号，新增取最大值 +1；首轮对外汇报后默认保持稳定，未经用户明确指令定稿/重排不得擅自重排（详见[测试规则](references/test-rules.md#用例-id-稳定策略)）。
-- 追溯条目用 `待覆盖`、`已覆盖`、`待确认` 管理，内嵌在产物中并与用例双向关联；交付前不得残留 `待覆盖`。详见 [需求追溯与待确认规范](references/traceability-matrix.md)。
+- 追溯条目用 `待覆盖`、`已覆盖`、`待确认` 管理，内嵌在产物中并与用例双向关联；交付前不得残留 `待覆盖`。`source` 四类取值为实际材料文件名、`需求原文`、`用户补充确认`、`外部规范:{规范名及版本}`；内联需求 `location` 写 `需求原文-{章节/段落/原句}`，外部技术规范必须用半角冒号并写明名称与版本。详见 [需求追溯与待确认规范](references/traceability-matrix.md)。
 
 ## 常见问题
 
@@ -192,7 +198,7 @@ Markdown 与 `--baseline` 比对校验用例集合、逐条内容与追溯一致
 
 **Excel 校验失败**
 
-优先检查：工作表是否齐全、主表是否恰好 `A1:K1` 合并、主表 `A1` 标题是否为 `测试用例 - {日期} - [{需求名称}]` 且日期与需求名称和 `生成说明` 一致、C 列是否符合 `[{模块}] {用例标题}` 格式、表头是否为 11 列固定顺序、是否冻结 `A3`、筛选范围是否正确、是否存在公式、`生成说明` 的 `用例数量` 是否与实际行数一致、追溯表是否至少 1 行数据。
+优先检查：工作表是否齐全、主表是否恰好 `A1:K1` 合并、主表 `A1` 标题是否为 `测试用例 - {日期} - [{需求名称}]` 且日期与需求名称和 `生成说明` 一致、C 列是否符合 `[{模块}] {用例标题}` 格式、表头是否为 11 列固定顺序、是否冻结 `A3`、筛选范围是否正确、是否存在公式、`生成说明` 的 `用例数量` 是否为纯文本（单元格 `data_type='s'`）且与实际行数一致、G–K 列表单元格是否符合编号规则（单项不带数字编号前缀，多项从 `1. ` 连续递增且每项正文非空）、追溯表是否至少 1 行数据。
 
 **XMind 校验失败**
 
