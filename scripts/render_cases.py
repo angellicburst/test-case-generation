@@ -49,16 +49,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--xmind", help="输出的 XMind (.xmind) 文件路径")
     parser.add_argument("--assign-ids", action="store_true", help="自动为缺少 ID 的用例补号")
     parser.add_argument("--id-prefix", help="补号使用的需求简写前缀")
-    parser.add_argument(
-        "--cleanup-baseline",
-        action="store_true",
-        help="全部校验通过后删除临时 IR 文件",
-    )
     parser.add_argument("--force", action="store_true", help="输出文件已存在时确认覆盖")
     args = parser.parse_args(argv)
 
     if args.markdown is None and args.excel is None and args.xmind is None:
         parser.error("--markdown、--excel 与 --xmind 至少指定一个。")
+    if args.id_prefix is not None and not args.assign_ids:
+        parser.error("--id-prefix 仅可与 --assign-ids 一起使用。")
 
     baseline_path = Path(args.baseline).expanduser().resolve()
     markdown_path = Path(args.markdown).expanduser().resolve() if args.markdown else None
@@ -94,7 +91,7 @@ def main(argv: list[str] | None = None) -> int:
         raw,
         args.assign_ids,
         args.id_prefix,
-        require_design_method=excel_path is not None,
+        require_design_method=excel_path is not None or xmind_path is not None,
     )
     if errors:
         print("渲染失败，未写出任何文件:", file=sys.stderr)
@@ -172,13 +169,7 @@ def main(argv: list[str] | None = None) -> int:
             )
         return 1
 
-    if args.cleanup_baseline:
-        try:
-            baseline_path.unlink(missing_ok=True)
-        except OSError as exc:
-            print(f"提示：临时 IR 未删除: {baseline_path}（{exc}）", file=sys.stderr)
-
-    if args.assign_ids and not args.cleanup_baseline:
+    if args.assign_ids:
         assigned = [
             case["id"] for case in ir["cases"] if case["id"] not in raw_case_ids
         ]
