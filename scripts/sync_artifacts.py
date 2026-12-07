@@ -74,12 +74,15 @@ def prepare_sync_ir(
         ir["meta"]["coverage"] = ""
         ir["meta"]["notes"] = ""
 
-    if assign_ids:
-        assign_missing_ids(ir["cases"], id_prefix)
-    ir["cases"] = canonical_tree_order(ir["cases"])
-    warnings.extend(collect_structure_warnings(ir["cases"]))
-    if renumber:
-        renumber_cases(ir["cases"], ir["traceability"], id_prefix)
+    try:
+        if assign_ids:
+            assign_missing_ids(ir["cases"], id_prefix)
+        ir["cases"] = canonical_tree_order(ir["cases"])
+        warnings.extend(collect_structure_warnings(ir["cases"]))
+        if renumber:
+            renumber_cases(ir["cases"], ir["traceability"], id_prefix)
+    except ValueError as exc:
+        return {}, [str(exc)], warnings
 
     entries, sync_errors, sync_warnings = sync_traceability_from_cases(
         ir["traceability"], ir["cases"]

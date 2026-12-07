@@ -8,6 +8,7 @@ from typing import Any
 STATUSES = {"待覆盖", "已覆盖", "待确认"}
 PENDING_FIELDS = ("issue", "assumption", "question")
 TRACE_ID_INVALID_PATTERN = re.compile(r"[\s,\[\]，]")
+EXTERNAL_SPEC_PREFIX = "外部规范:"
 
 
 def _text_field(value: Any) -> str:
@@ -131,6 +132,21 @@ def validate_traceability_entries(
             errors.append(f"{label}（{trace_id}）的 source 与 location 不得包含换行。")
             continue
 
+        if source.startswith("外部规范："):
+            errors.append(
+                f"{label}（{trace_id}）的 source 使用了全角冒号“外部规范：”，"
+                f"请改为半角“{EXTERNAL_SPEC_PREFIX}”。"
+            )
+            continue
+        if source.startswith(EXTERNAL_SPEC_PREFIX) and not source[
+            len(EXTERNAL_SPEC_PREFIX) :
+        ].strip():
+            errors.append(
+                f"{label}（{trace_id}）的 source 以“{EXTERNAL_SPEC_PREFIX}”开头时，"
+                "必须写明规范名称与版本。"
+            )
+            continue
+
         status = _text_field(entry.get("status"))
         if status not in STATUSES:
             errors.append(
@@ -158,6 +174,11 @@ def validate_traceability_entries(
         }
 
         if status == "待确认":
+            if _text_field(entry.get("rule")):
+                errors.append(
+                    f"{label}（{trace_id}）为待确认条目，不得填写 rule 字段。"
+                )
+                continue
             pending_values = {
                 field: _text_field(entry.get(field)) for field in PENDING_FIELDS
             }

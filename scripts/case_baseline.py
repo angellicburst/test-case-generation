@@ -43,15 +43,20 @@ REQUIREMENTS_FILE = Path(__file__).resolve().parents[1] / "requirements.txt"
 RESERVED_SHEET_NAMES = ("生成说明", "需求追溯", "待确认项")
 SHEET_NAME_INVALID_PATTERN = re.compile(r"[:\\/?*\[\]\r\n]")
 PLACEHOLDER_IDS = {"", "TC-NEW", "NEW"}
-ID_PATTERN = re.compile(r"^(.+?)-(\d+)$")
 ID_INVALID_PATTERN = re.compile(r"[\s,\[\]，]")
+CASE_ID_PREFIX_PATTERN = re.compile(r"^TC-[A-Z0-9]{2,8}\Z", re.ASCII)
+CASE_ID_PATTERN = re.compile(r"^(TC-[A-Z0-9]{2,8})-(\d{3,})\Z", re.ASCII)
 TITLE_PATTERN = re.compile(r"^测试用例\s*-\s*(.+?)\s*-\s*\[(.+)\]\s*$")
 EXCEL_TITLE_MODULE_PATTERN = re.compile(r"^\[([^\]\r\n]+)\] ([^\r\n]+)$")
 COUNT_PATTERN = re.compile(r"^>\s*用例数量[:：]\s*用例\s*(\d+)\s*条\s*$")
 CASE_LINE_PATTERN = re.compile(r"^(\s*)- \[ \] \[([^\]\r\n]+)\] (正向|反向)-(.+)-(P[0-4])\s*$")
 UNPREFIXED_CASE_LINE_PATTERN = re.compile(r"^(\s*)- \[ \] (正向|反向)-(.+)-(P[0-4])\s*$")
 CASE_TYPE_ORDER = {name: index for index, name in enumerate(ALLOWED_CASE_TYPES)}
-CASE_ID_IN_TITLE_PATTERN = re.compile(r"TC-[A-Z0-9]+-\d+")
+CASE_ID_IN_TITLE_PATTERN = re.compile(
+    r"(?<![A-Za-z0-9])TC(?:-[A-Za-z0-9]+)*-\d+(?![A-Za-z0-9])",
+    re.IGNORECASE | re.ASCII,
+)
+TITLE_LEADING_BRACKET_PATTERN = re.compile(r"^\[[^\]\r\n]+\]")
 REF_LINE_PATTERN = re.compile(r"^\s*> (?:\[([^\[\]]+)\])?\s*追溯[:：]\s*(.+?)\s*$")
 FIELD_PATTERN = re.compile(r"^- (前置操作|测试数据|测试步骤|预期结果|后置操作)$")
 ITEM_PATTERN = re.compile(r"^(?:[-*+]|\d+\.)\s+(.*)$")
@@ -170,6 +175,45 @@ def validate_sheet_name(name: str, label: str = "工作表名") -> list[str]:
     return errors
 
 
+CASE_ID_FORMAT_HINT = "TC-{需求简写}-{三位及以上流水号}"
+
+
+def validate_case_id(case_id: Any) -> str | None:
+    """Return an error message when ``case_id`` breaks the ID contract."""
+    if case_id is None:
+        raw = ""
+    elif isinstance(case_id, str):
+        raw = case_id
+    else:
+        raw = str(case_id)
+    text = raw.strip()
+    if not text:
+        return "用例 ID 不能为空。"
+    if raw != text:
+        return f"用例 ID '{text}' 含首尾空白或换行。"
+    if CASE_ID_PATTERN.match(text):
+        return None
+    if ID_INVALID_PATTERN.search(text):
+        return f"用例 ID '{text}' 含非法字符（空白、逗号或方括号）。"
+    return (
+        f"用例 ID '{text}' 不符合格式 {CASE_ID_FORMAT_HINT}"
+        "（需求简写为 2~8 位大写字母或数字）。"
+    )
+
+
+def validate_id_prefix(prefix: Any) -> str | None:
+    """Return an error message when a non-empty ``--id-prefix`` is malformed."""
+    text = _text(prefix)
+    if not text:
+        return None
+    if CASE_ID_PREFIX_PATTERN.match(text):
+        return None
+    return (
+        f"id-prefix '{text}' 不符合格式 TC-{{需求简写}}"
+        "（2~8 位大写字母或数字，例如 TC-SLXQ）。"
+    )
+
+
 def normalize_case(raw: Any) -> dict[str, Any]:
     case = raw if isinstance(raw, dict) else {}
     refs = case.get("traceability_refs")
@@ -209,8 +253,9 @@ def normalize_baseline(payload: Any) -> dict[str, Any]:
         entries = []
     raw_cases = payload.get("cases")
     cases = [normalize_case(case) for case in raw_cases] if isinstance(raw_cases, (list, tuple)) else []
+    raw_version = payload.get("schema_version")
     return {
-        "schema_version": SCHEMA_VERSION,
+        "schema_version": raw_version if isinstance(raw_version, str) else "",
         "meta": normalize_meta(payload.get("meta")),
         "traceability": entries,
         "cases": cases,
@@ -256,7 +301,9 @@ def validate_baseline(
     if not isinstance(payload, dict):
         return ["IR 根节点必须是对象。"]
 
-    if "schema_version" in payload and (
+    if "schema_version" not in payload:
+        errors.append(f"schema_version 缺失，必须为字符串 \"{SCHEMA_VERSION}\"。")
+    elif (
         not isinstance(payload["schema_version"], str)
         or payload["schema_version"] != SCHEMA_VERSION
     ):
@@ -368,8 +415,9 @@ def validate_baseline(
                     f"{label}缺少用例 ID，请先执行 --assign-ids 或在 IR 中填写 TC-{{需求简写}}-流水号。"
                 )
         else:
-            if ID_INVALID_PATTERN.search(case_id):
-                errors.append(f"{label}的用例 ID '{case_id}' 含非法字符（空白、逗号或方括号）。")
+            case_id_error = validate_case_id(case_id)
+            if case_id_error:
+                errors.append(f"{label}的{case_id_error}")
             elif case_id in seen_ids:
                 errors.append(f"用例 ID 重复: '{case_id}'。")
             seen_ids.add(case_id)
@@ -420,6 +468,14 @@ def validate_baseline(
         else:
             if case["module"] and title.startswith(f"[{case['module']}]"):
                 errors.append(f"{label}（{case_id}）的 title 不得包含模块前缀“[{case['module']}]”。")
+            bracket_hit = TITLE_LEADING_BRACKET_PATTERN.match(title)
+            if bracket_hit and not (
+                case["module"] and title.startswith(f"[{case['module']}]")
+            ):
+                errors.append(
+                    f"{label}（{case_id}）的 title 不得以方括号标记"
+                    f"“{bracket_hit.group(0)}”开头。"
+                )
             if _has_newline(title):
                 errors.append(f"{label}（{case_id}）的 title 不得包含换行。")
             elif title.startswith(("正向-", "反向-")):
@@ -692,7 +748,7 @@ def _most_common_prefix(cases: list[dict[str, Any]]) -> str:
     counts: Counter[str] = Counter()
     order: list[str] = []
     for case in cases:
-        match = ID_PATTERN.match(case["id"])
+        match = CASE_ID_PATTERN.match(case["id"])
         if not match:
             continue
         prefix = match.group(1)
@@ -705,15 +761,21 @@ def _most_common_prefix(cases: list[dict[str, Any]]) -> str:
 
 
 def assign_missing_ids(cases: list[dict[str, Any]], id_prefix: str | None = None) -> list[str]:
+    explicit_prefix = _text(id_prefix)
+    if explicit_prefix:
+        prefix_error = validate_id_prefix(explicit_prefix)
+        if prefix_error:
+            raise ValueError(prefix_error)
+
     used = {case["id"] for case in cases if case["id"] not in PLACEHOLDER_IDS}
     prefix_max: dict[str, int] = {}
     for case_id in used:
-        match = ID_PATTERN.match(case_id)
+        match = CASE_ID_PATTERN.match(case_id)
         if match:
             prefix = match.group(1)
             prefix_max[prefix] = max(prefix_max.get(prefix, 0), int(match.group(2)))
 
-    prefix = _text(id_prefix) or _most_common_prefix(cases) or "TC-CASE"
+    prefix = explicit_prefix or _most_common_prefix(cases) or "TC-CASE"
     number = prefix_max.get(prefix, 0)
     assigned: list[str] = []
     for case in cases:
@@ -810,6 +872,9 @@ def prepare_render_ir(
     This is the single owner of the render pipeline: draft pre-check →
     normalization/settlement → final full validation.
     """
+    prefix_error = validate_id_prefix(id_prefix) if assign_ids else None
+    if prefix_error:
+        return {}, [prefix_error], []
     errors = validate_baseline(
         raw,
         allow_unassigned_ids=assign_ids,
@@ -923,15 +988,30 @@ def renumber_cases(
     traceability: Any,
     id_prefix: str | None = None,
 ) -> dict[str, str]:
+    explicit = _text(id_prefix)
+    if explicit:
+        prefix_error = validate_id_prefix(explicit)
+        if prefix_error:
+            raise ValueError(prefix_error)
+    invalid = [
+        case["id"] or "空 ID"
+        for case in cases
+        if not CASE_ID_PATTERN.match(case["id"])
+    ]
+    if invalid:
+        raise ValueError(
+            f"以下用例 ID 不符合格式 {CASE_ID_FORMAT_HINT}，无法重排："
+            + "、".join(invalid)
+            + "。请先修正为合规 ID 或使用 assign-ids 补号。"
+        )
+
     ordered = canonical_tree_order(cases)
     cases[:] = ordered
-    default_prefix = _most_common_prefix(cases) or "TC-CASE"
-    explicit = _text(id_prefix)
     counters: dict[str, int] = {}
     mapping: dict[str, str] = {}
     for case in cases:
         old_id = case["id"]
-        prefix = explicit or (ID_PATTERN.match(old_id).group(1) if ID_PATTERN.match(old_id) else default_prefix)
+        prefix = explicit or CASE_ID_PATTERN.match(old_id).group(1)
         counters[prefix] = counters.get(prefix, 0) + 1
         new_id = f"{prefix}-{counters[prefix]:03d}"
         mapping[old_id] = new_id
@@ -1733,48 +1813,7 @@ def _parse_traceability_sheet(
     return entries
 
 
-def _merge_duplicate_entries(
-    entries: list[dict[str, Any]], warnings: list[str]
-) -> list[dict[str, Any]]:
-    """Merge identical trace rows; preserve same-ID rows with conflicting content."""
-    by_id: dict[str, dict[str, Any]] = {}
-    result: list[dict[str, Any]] = []
-    dropped = 0
-    for entry in entries:
-        trace_id = _text(entry.get("id"))
-        if trace_id and trace_id in by_id:
-            target = by_id[trace_id]
-            if _entry_content_key(entry) == _entry_content_key(target):
-                if _text(entry.get("status")) != "待确认":
-                    for case_id in entry.get("case_ids", []):
-                        if case_id not in target.setdefault("case_ids", []):
-                            target["case_ids"].append(case_id)
-                dropped += 1
-                continue
-        if trace_id:
-            by_id.setdefault(trace_id, entry)
-        result.append(entry)
-    if dropped:
-        warnings.append(f"合并了 {dropped} 条重复的追溯条目。")
-    return result
-
-
-def _entry_content_key(entry: dict[str, Any]) -> tuple[str, ...]:
-    return tuple(
-        _text(entry.get(field))
-        for field in (
-            "status",
-            "source",
-            "location",
-            "rule",
-            "issue",
-            "assumption",
-            "question",
-        )
-    )
-
-
-def _conflicting_trace_id_errors(
+def _duplicate_trace_id_errors(
     entries: list[Any], source_label: str
 ) -> list[str]:
     seen: set[str] = set()
@@ -1787,7 +1826,7 @@ def _conflicting_trace_id_errors(
             continue
         if trace_id in seen:
             errors.append(
-                f"{source_label} 存在冲突的重复追溯 ID: '{trace_id}'。"
+                f"{source_label} 存在重复追溯 ID: '{trace_id}'。"
             )
         else:
             seen.add(trace_id)
@@ -1797,10 +1836,9 @@ def _conflicting_trace_id_errors(
 def parse_excel_to_ir(
     excel_path: str | Path,
     sheet_name: str = "测试用例",
-    merge_duplicates: bool = False,
 ) -> tuple[dict[str, Any], list[str], list[str]]:
     ir, errors, warnings, _sheetnames = _parse_excel_with_sheets(
-        excel_path, sheet_name=sheet_name, merge_duplicates=merge_duplicates
+        excel_path, sheet_name=sheet_name
     )
     return ir, errors, warnings
 
@@ -1808,7 +1846,6 @@ def parse_excel_to_ir(
 def _parse_excel_with_sheets(
     excel_path: str | Path,
     sheet_name: str = "测试用例",
-    merge_duplicates: bool = False,
 ) -> tuple[dict[str, Any], list[str], list[str], list[str]]:
     path = Path(excel_path)
     openpyxl = _require_openpyxl()
@@ -1851,8 +1888,6 @@ def _parse_excel_with_sheets(
             errors.append("工作簿缺少“需求追溯”工作表。")
         if "待确认项" in sheetnames:
             entries.extend(_parse_traceability_sheet(workbook["待确认项"], "待确认", errors))
-        if merge_duplicates:
-            entries = _merge_duplicate_entries(entries, warnings)
 
         ir = {
             "schema_version": SCHEMA_VERSION,
@@ -2631,7 +2666,6 @@ def merge_artifacts_to_ir(
         excel_ir, excel_errors, excel_warnings = parse_excel_to_ir(
             excel_path,
             sheet_name=sheet_name,
-            merge_duplicates=True,
         )
         errors.extend(excel_errors)
         warnings.extend(excel_warnings)
@@ -2652,11 +2686,11 @@ def merge_artifacts_to_ir(
         return {}, errors, warnings
 
     if md_ir is not None:
-        errors.extend(_conflicting_trace_id_errors(md_ir["traceability"], "Markdown"))
+        errors.extend(_duplicate_trace_id_errors(md_ir["traceability"], "Markdown"))
     if excel_ir is not None:
-        errors.extend(_conflicting_trace_id_errors(excel_ir["traceability"], "Excel"))
+        errors.extend(_duplicate_trace_id_errors(excel_ir["traceability"], "Excel"))
     if xmind_ir is not None:
-        errors.extend(_conflicting_trace_id_errors(xmind_ir["traceability"], "XMind"))
+        errors.extend(_duplicate_trace_id_errors(xmind_ir["traceability"], "XMind"))
     if errors:
         return {}, errors, warnings
 
@@ -3417,10 +3451,9 @@ def _cli_id_errors(ir: dict[str, Any], require_all: bool) -> list[str]:
                     f"{label}缺少用例 ID，无法重排；请先用 assign-ids 补号。"
                 )
             continue
-        if ID_INVALID_PATTERN.search(case_id):
-            errors.append(
-                f"{label}的用例 ID '{case_id}' 含非法字符（空白、逗号或方括号）。"
-            )
+        case_id_error = validate_case_id(case_id)
+        if case_id_error:
+            errors.append(f"{label}的{case_id_error}")
             continue
         if case_id in seen:
             errors.append(f"用例 ID 重复: '{case_id}'。")
@@ -3439,7 +3472,9 @@ def _cli_raw_guard(raw: Any, require_all: bool) -> list[str]:
         errors.append("meta 必须是对象。")
     elif isinstance(meta, dict) and "case_count" in meta:
         errors.append("meta 不得包含派生字段 case_count。")
-    if "schema_version" in raw and raw["schema_version"] != SCHEMA_VERSION:
+    if "schema_version" not in raw:
+        errors.append(f"schema_version 缺失，必须为字符串 \"{SCHEMA_VERSION}\"。")
+    elif raw["schema_version"] != SCHEMA_VERSION:
         errors.append(f"schema_version 仅支持字符串 \"{SCHEMA_VERSION}\"。")
 
     raw_cases = raw.get("cases")

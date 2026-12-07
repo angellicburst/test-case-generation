@@ -25,7 +25,6 @@ import case_baseline  # noqa: E402
 import validate_xmind_cases  # noqa: E402
 from case_baseline import (  # noqa: E402
     PENDING_HEADERS,
-    _merge_duplicate_entries,
     assign_missing_ids,
     canonical_tree_order,
     collect_structure_warnings,
@@ -753,21 +752,6 @@ class MarkdownV2Tests(unittest.TestCase):
             self.assertEqual(sync_code, 1)
             self.assertFalse(output.exists())
 
-    def test_merge_duplicate_trace_ids_keeps_conflicting_rows(self):
-        first = deepcopy(TraceabilityAndBaselineTests.COVERED)
-        same = deepcopy(first)
-        same["case_ids"] = ["TC-A-002"]
-        conflicts = [deepcopy(first), {**deepcopy(first), "rule": "另一条规则"}]
-
-        merged = _merge_duplicate_entries([first, same], [])
-        self.assertEqual(len(merged), 1)
-        self.assertEqual(merged[0]["case_ids"], ["TC-A-001", "TC-A-002"])
-
-        for conflict in (conflicts, [deepcopy(first), {**deepcopy(first), "status": "待确认"}]):
-            with self.subTest(conflict=conflict[1].get("rule", conflict[1].get("status"))):
-                kept = _merge_duplicate_entries(conflict, [])
-                self.assertEqual(len(kept), 2)
-
     def test_export_rejects_inconsistent_dual_sources_without_output(self):
         mutations = (
             ("requirement_name", lambda workbook: workbook["生成说明"].__setitem__("B2", "其他需求")),
@@ -818,51 +802,65 @@ class MarkdownV2Tests(unittest.TestCase):
                 self.assertEqual(code, 1)
                 self.assertFalse(output.exists())
 
-    def test_conflicting_excel_trace_ids_block_export_and_sync_without_writes(self):
-        with tempfile.TemporaryDirectory() as directory:
-            directory_path = Path(directory)
-            baseline = directory_path / "ir.json"
-            markdown = directory_path / "cases.md"
-            excel = directory_path / "cases.xlsx"
-            xmind = directory_path / "cases.xmind"
-            baseline.write_text(json.dumps(valid_ir(), ensure_ascii=False), encoding="utf-8")
-            self.assertEqual(
-                render_cases_main(
-                    ["--baseline", str(baseline), "--markdown", str(markdown), "--excel", str(excel)]
-                ),
-                0,
-            )
-
-            workbook = load_workbook(excel)
-            sheet = workbook["需求追溯"]
-            sheet.append([sheet.cell(3, column).value for column in range(1, 6)])
-            sheet["D4"] = "冲突的追溯规则"
-            workbook.save(excel)
-            workbook.close()
-            before = {
-                path: hashlib.sha256(path.read_bytes()).digest()
-                for path in (markdown, excel)
-            }
-            output = directory_path / "must-not-exist.json"
-
-            with redirect_stderr(io.StringIO()) as export_stderr:
-                export_code = case_baseline.main(
-                    ["export", "--excel", str(excel), "--output", str(output)]
+    def test_duplicate_excel_trace_ids_block_export_and_sync_without_writes(self):
+        for duplicate_rule in (None, "冲突的追溯规则"):
+            with self.subTest(
+                duplicate_rule=duplicate_rule
+            ), tempfile.TemporaryDirectory() as directory:
+                directory_path = Path(directory)
+                baseline = directory_path / "ir.json"
+                markdown = directory_path / "cases.md"
+                excel = directory_path / "cases.xlsx"
+                baseline.write_text(
+                    json.dumps(valid_ir(), ensure_ascii=False), encoding="utf-8"
                 )
-            with redirect_stderr(io.StringIO()) as sync_stderr:
-                sync_code = sync_artifacts_main(
-                    ["--from-markdown", str(markdown), "--excel", str(excel)]
+                self.assertEqual(
+                    render_cases_main(
+                        [
+                            "--baseline",
+                            str(baseline),
+                            "--markdown",
+                            str(markdown),
+                            "--excel",
+                            str(excel),
+                        ]
+                    ),
+                    0,
                 )
 
-            self.assertEqual(export_code, 1)
-            self.assertEqual(sync_code, 1)
-            self.assertIn("冲突的重复追溯 ID", export_stderr.getvalue())
-            self.assertIn("冲突的重复追溯 ID", sync_stderr.getvalue())
-            self.assertFalse(output.exists())
-            self.assertEqual(
-                {path: hashlib.sha256(path.read_bytes()).digest() for path in before},
-                before,
-            )
+                workbook = load_workbook(excel)
+                sheet = workbook["需求追溯"]
+                sheet.append(
+                    [sheet.cell(3, column).value for column in range(1, 6)]
+                )
+                if duplicate_rule is not None:
+                    sheet["D4"] = duplicate_rule
+                workbook.save(excel)
+                workbook.close()
+                before = {
+                    path: hashlib.sha256(path.read_bytes()).digest()
+                    for path in (markdown, excel)
+                }
+                output = directory_path / "must-not-exist.json"
+
+                with redirect_stderr(io.StringIO()) as export_stderr:
+                    export_code = case_baseline.main(
+                        ["export", "--excel", str(excel), "--output", str(output)]
+                    )
+                with redirect_stderr(io.StringIO()) as sync_stderr:
+                    sync_code = sync_artifacts_main(
+                        ["--from-markdown", str(markdown), "--excel", str(excel)]
+                    )
+
+                self.assertEqual(export_code, 1)
+                self.assertEqual(sync_code, 1)
+                self.assertIn("重复追溯 ID", export_stderr.getvalue())
+                self.assertIn("重复追溯 ID", sync_stderr.getvalue())
+                self.assertFalse(output.exists())
+                self.assertEqual(
+                    {path: hashlib.sha256(path.read_bytes()).digest() for path in before},
+                    before,
+                )
 
     def test_cli_validates_and_fixes(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -928,7 +926,7 @@ class TraceabilityAndBaselineTests(unittest.TestCase):
         "location": "1.1 规则",
         "rule": "规则 A",
         "status": "已覆盖",
-        "case_ids": ["TC-A-001"],
+        "case_ids": ["TC-AA-001"],
     }
     PENDING = {
         "id": "TRACE-B",
@@ -946,7 +944,7 @@ class TraceabilityAndBaselineTests(unittest.TestCase):
         )
         self.assertEqual(errors, [])
         self.assertEqual(list(matrix), ["TRACE-A", "TRACE-B"])
-        self.assertEqual(matrix["TRACE-A"]["case_ids"], ["TC-A-001"])
+        self.assertEqual(matrix["TRACE-A"]["case_ids"], ["TC-AA-001"])
         self.assertNotIn("rule", matrix["TRACE-B"])
 
     def test_validate_entries_rejects_legacy_case_titles(self):
@@ -975,9 +973,37 @@ class TraceabilityAndBaselineTests(unittest.TestCase):
         self.assertTrue(any("必须至少关联一个用例" in error for error in errors), errors)
 
     def test_validate_entries_rejects_case_ids_on_pending(self):
-        entry = {**deepcopy(self.PENDING), "case_ids": ["TC-A-001"]}
+        entry = {**deepcopy(self.PENDING), "case_ids": ["TC-AA-001"]}
         _, errors = validate_traceability_entries([entry])
         self.assertTrue(any("不得关联用例" in error for error in errors), errors)
+
+    def test_validate_entries_rejects_rule_on_pending(self):
+        entry = {**deepcopy(self.PENDING), "rule": "不该出现在待确认条目的规则"}
+        _, errors = validate_traceability_entries([entry])
+        self.assertTrue(
+            any("为待确认条目，不得填写 rule 字段" in error for error in errors),
+            errors,
+        )
+
+    def test_validate_entries_enforces_external_spec_source_prefix(self):
+        full_width = {**deepcopy(self.COVERED), "source": "外部规范：GB/T 25000.51"}
+        _, errors = validate_traceability_entries([full_width])
+        self.assertTrue(any("全角冒号" in error for error in errors), errors)
+
+        for source in ("外部规范:", "外部规范:   "):
+            with self.subTest(source=source):
+                empty_name = {**deepcopy(self.COVERED), "source": source}
+                _, errors = validate_traceability_entries([empty_name])
+                self.assertTrue(
+                    any("必须写明规范名称与版本" in error for error in errors), errors
+                )
+
+        accepted = {
+            **deepcopy(self.COVERED),
+            "source": "外部规范:GB/T 25000.51-2016",
+        }
+        _, errors = validate_traceability_entries([accepted])
+        self.assertEqual(errors, [])
 
     def test_parse_and_format_trace_id_list(self):
         ids, errors = parse_trace_id_list("TRACE-A, TRACE-B，TRACE-B")
@@ -1008,14 +1034,14 @@ class TraceabilityAndBaselineTests(unittest.TestCase):
             }
         ]
         cases = [
-            {"id": "TC-A-001", "traceability_refs": ["TRACE-A"]},
-            {"id": "TC-A-002", "traceability_refs": ["TRACE-A"]},
+            {"id": "TC-AA-001", "traceability_refs": ["TRACE-A"]},
+            {"id": "TC-AA-002", "traceability_refs": ["TRACE-A"]},
         ]
         result, errors, warnings = sync_traceability_from_cases(traceability, cases)
         self.assertEqual(errors, [])
         self.assertEqual(warnings, [])
         self.assertEqual(result["TRACE-A"]["status"], "已覆盖")
-        self.assertEqual(result["TRACE-A"]["case_ids"], ["TC-A-001", "TC-A-002"])
+        self.assertEqual(result["TRACE-A"]["case_ids"], ["TC-AA-001", "TC-AA-002"])
         self.assertEqual(traceability[0]["status"], "待覆盖")
 
     def test_sync_accepts_matrix_dict_input(self):
@@ -1027,7 +1053,7 @@ class TraceabilityAndBaselineTests(unittest.TestCase):
                 "status": "待覆盖",
             }
         }
-        cases = [{"id": "TC-A-001", "traceability_refs": ["TRACE-A"]}]
+        cases = [{"id": "TC-AA-001", "traceability_refs": ["TRACE-A"]}]
         result, errors, warnings = sync_traceability_from_cases(matrix, cases)
         self.assertEqual(errors, [])
         self.assertEqual(warnings, [])
@@ -1036,7 +1062,7 @@ class TraceabilityAndBaselineTests(unittest.TestCase):
     def test_sync_strips_status_whitespace_before_settling(self):
         pending = {**deepcopy(self.PENDING), "status": " 待确认 "}
         _, errors, _ = sync_traceability_from_cases(
-            [pending], [{"id": "TC-A-001", "traceability_refs": ["TRACE-B"]}]
+            [pending], [{"id": "TC-AA-001", "traceability_refs": ["TRACE-B"]}]
         )
         self.assertTrue(any("不得引用待确认条目" in error for error in errors), errors)
 
@@ -1048,7 +1074,7 @@ class TraceabilityAndBaselineTests(unittest.TestCase):
             "status": " 待覆盖 ",
         }
         result, errors, _ = sync_traceability_from_cases(
-            [covering], [{"id": "TC-A-001", "traceability_refs": ["TRACE-A"]}]
+            [covering], [{"id": "TC-AA-001", "traceability_refs": ["TRACE-A"]}]
         )
         self.assertEqual(errors, [])
         self.assertEqual(result["TRACE-A"]["status"], "已覆盖")
@@ -1059,7 +1085,7 @@ class TraceabilityAndBaselineTests(unittest.TestCase):
         self.assertIn("重复项", message)
 
     def test_sync_blocks_reference_to_pending_entry(self):
-        cases = [{"id": "TC-A-001", "traceability_refs": ["TRACE-B"]}]
+        cases = [{"id": "TC-AA-001", "traceability_refs": ["TRACE-B"]}]
         _, errors, _ = sync_traceability_from_cases(
             [deepcopy(self.PENDING)], cases
         )
@@ -1241,7 +1267,7 @@ class ExcelV2Tests(unittest.TestCase):
             save_workbook_atomic(build_workbook_from_ir(valid_ir()), path)
             self.assertTrue(validate_excel_file(path, sheet_name=" "))
 
-    def test_schema_version_must_be_exact_string_when_present(self):
+    def test_schema_version_must_be_present_and_exact_string(self):
         for value in ("99.0", 2.0, None):
             with self.subTest(value=value):
                 ir = valid_ir()
@@ -1252,7 +1278,8 @@ class ExcelV2Tests(unittest.TestCase):
                 )
         ir = valid_ir()
         ir.pop("schema_version")
-        self.assertEqual(validate_baseline(ir), [])
+        errors = validate_baseline(ir)
+        self.assertTrue(any("schema_version 缺失" in error for error in errors), errors)
 
     def test_traceability_sheet_rules(self):
         self._assert_error(
@@ -2127,6 +2154,60 @@ class CaseBaselineTests(unittest.TestCase):
                 errors = validate_baseline(ir)
                 self.assertTrue(any("title 不得包含模块前缀“[注册模块]”" in error for error in errors), errors)
 
+    def test_validate_rejects_any_leading_bracket_title(self):
+        ir = valid_ir()
+        ir["cases"][0]["title"] = "[旧模块] 合法手机号注册成功"
+        errors = validate_baseline(ir)
+        self.assertTrue(
+            any("不得以方括号标记“[旧模块]”开头" in error for error in errors),
+            errors,
+        )
+
+    def test_validate_rejects_malformed_case_ids(self):
+        for case_id in ("TC-001", "case1", "TC-A-001", "TC-ZC-01"):
+            with self.subTest(case_id=case_id):
+                ir = valid_ir()
+                ir["cases"][0]["id"] = case_id
+                ir["traceability"][0]["case_ids"] = [case_id]
+                errors = validate_baseline(ir)
+                self.assertTrue(
+                    any("不符合格式" in error for error in errors), errors
+                )
+
+    def test_title_id_detection_is_case_insensitive_and_multi_hyphen(self):
+        for title, expected in (
+            ("小写 tc-zc-001 混入标题", "tc-zc-001"),
+            ("多连字符 TC-A-B-C-12 混入标题", "TC-A-B-C-12"),
+        ):
+            with self.subTest(title=title):
+                ir = valid_ir()
+                ir["cases"][0]["title"] = title
+                errors = validate_baseline(ir)
+                self.assertTrue(
+                    any(
+                        f"不得包含用例 ID '{expected}'" in error for error in errors
+                    ),
+                    errors,
+                )
+
+    def test_title_id_detection_excludes_partial_matches(self):
+        pattern = case_baseline.CASE_ID_IN_TITLE_PATTERN
+        self.assertIsNotNone(pattern.search("前缀 TC-ZC-001 后缀"))
+        for title in ("xTC-ZC-001 注册成功", "TC-ZC-001a 注册成功"):
+            with self.subTest(title=title):
+                self.assertIsNone(pattern.search(title))
+
+    def test_validate_case_id_rejects_non_ascii_and_trailing_whitespace(self):
+        self.assertIsNone(case_baseline.validate_case_id("TC-ZC-001"))
+        for case_id in (
+            "TC-ZC-١٢٣",
+            "TC-ZC-001\n",
+            "TC-ZC-001 ",
+            "\nTC-ZC-001",
+        ):
+            with self.subTest(case_id=case_id):
+                self.assertIsNotNone(case_baseline.validate_case_id(case_id), case_id)
+
     def test_validate_rejects_meta_violations(self):
         for mutate, expected in (
             (lambda ir: ir["meta"].update(case_count=1), "case_count"),
@@ -2205,32 +2286,55 @@ class CaseBaselineTests(unittest.TestCase):
 
     def test_assign_ids_infers_prefix_and_keeps_ids_unique(self):
         cases = [
-            {"id": "TC-A-001"},
-            {"id": "TC-A-002"},
-            {"id": "TC-B-001"},
+            {"id": "TC-AA-001"},
+            {"id": "TC-AA-002"},
+            {"id": "TC-BB-001"},
             {"id": "TC-NEW"},
             {"id": "NEW"},
         ]
         assigned = assign_missing_ids(cases)
-        self.assertEqual(assigned, ["TC-A-003", "TC-A-004"])
+        self.assertEqual(assigned, ["TC-AA-003", "TC-AA-004"])
         self.assertEqual(len({case["id"] for case in cases}), len(cases))
 
     def test_renumber_multi_prefix_syncs_links(self):
         cases = [
-            {"id": "TC-A-010", "module": "M", "type": "功能测试", "group": ""},
-            {"id": "TC-B-020", "module": "M", "type": "功能测试", "group": ""},
+            {"id": "TC-AA-010", "module": "M", "type": "功能测试", "group": ""},
+            {"id": "TC-BB-020", "module": "M", "type": "功能测试", "group": ""},
         ]
         traceability = [
             {
                 "id": "TRACE-1",
                 "status": "已覆盖",
-                "case_ids": ["TC-A-010", "TC-B-020"],
+                "case_ids": ["TC-AA-010", "TC-BB-020"],
             }
         ]
         mapping = renumber_cases(cases, traceability)
-        self.assertEqual([case["id"] for case in cases], ["TC-A-001", "TC-B-001"])
-        self.assertEqual(mapping["TC-B-020"], "TC-B-001")
-        self.assertEqual(traceability[0]["case_ids"], ["TC-A-001", "TC-B-001"])
+        self.assertEqual([case["id"] for case in cases], ["TC-AA-001", "TC-BB-001"])
+        self.assertEqual(mapping["TC-BB-020"], "TC-BB-001")
+        self.assertEqual(traceability[0]["case_ids"], ["TC-AA-001", "TC-BB-001"])
+
+    def test_assign_ids_rejects_malformed_id_prefix(self):
+        cases = [{"id": "TC-NEW"}]
+        with self.assertRaises(ValueError) as raised:
+            assign_missing_ids(cases, "BAD")
+        self.assertIn("id-prefix", str(raised.exception))
+        self.assertEqual(cases[0]["id"], "TC-NEW")
+
+    def test_renumber_rejects_non_standard_case_ids(self):
+        cases = [{"id": "CUSTOM", "module": "M", "type": "功能测试", "group": ""}]
+        with self.assertRaises(ValueError) as raised:
+            renumber_cases(cases, [], id_prefix="TC-ZC")
+        self.assertIn("不符合格式", str(raised.exception))
+        self.assertEqual(cases[0]["id"], "CUSTOM")
+
+        for malformed in ("TC-001", "TC-A-001", "TC-ZC-001\n"):
+            with self.subTest(malformed=malformed):
+                cases = [
+                    {"id": malformed, "module": "M", "type": "功能测试", "group": ""}
+                ]
+                with self.assertRaises(ValueError):
+                    renumber_cases(cases, [])
+                self.assertEqual(cases[0]["id"], malformed)
 
     def test_renumber_continuous_for_single_prefix_and_buckets_for_multi(self):
         cases = [{"id": "TC-ZC-005"}, {"id": "TC-ZC-009"}]
@@ -2241,18 +2345,18 @@ class CaseBaselineTests(unittest.TestCase):
         self.assertEqual(mapping["TC-ZC-009"], "TC-ZC-002")
 
         cases = [
-            {"id": "TC-A-005", "module": "M", "type": "功能测试", "group": ""},
-            {"id": "TC-B-009", "module": "M", "type": "功能测试", "group": ""},
-            {"id": "TC-A-010", "module": "M", "type": "功能测试", "group": ""},
+            {"id": "TC-AA-005", "module": "M", "type": "功能测试", "group": ""},
+            {"id": "TC-BB-009", "module": "M", "type": "功能测试", "group": ""},
+            {"id": "TC-AA-010", "module": "M", "type": "功能测试", "group": ""},
         ]
         renumber_cases(cases, [])
         self.assertEqual(
-            [case["id"] for case in cases], ["TC-A-001", "TC-B-001", "TC-A-002"]
+            [case["id"] for case in cases], ["TC-AA-001", "TC-BB-001", "TC-AA-002"]
         )
 
-        cases = [{"id": "TC-A-005", "module": "M", "type": "功能测试", "group": ""}]
-        renumber_cases(cases, [], id_prefix="TC-Z")
-        self.assertEqual(cases[0]["id"], "TC-Z-001")
+        cases = [{"id": "TC-AA-005", "module": "M", "type": "功能测试", "group": ""}]
+        renumber_cases(cases, [], id_prefix="TC-ZZ")
+        self.assertEqual(cases[0]["id"], "TC-ZZ-001")
 
     def test_canonical_tree_order_groups_by_first_appearance(self):
         cases = [
@@ -2304,9 +2408,9 @@ class CaseBaselineTests(unittest.TestCase):
 
     def test_renumber_keeps_case_ids_in_case_order(self):
         cases = [
-            {"id": "TC-A-001", "module": "B", "type": "功能测试", "group": ""},
-            {"id": "TC-A-002", "module": "A", "type": "功能测试", "group": ""},
-            {"id": "TC-A-003", "module": "B", "type": "功能测试", "group": ""},
+            {"id": "TC-AA-001", "module": "B", "type": "功能测试", "group": ""},
+            {"id": "TC-AA-002", "module": "A", "type": "功能测试", "group": ""},
+            {"id": "TC-AA-003", "module": "B", "type": "功能测试", "group": ""},
         ]
         entries = [
             {
@@ -2315,7 +2419,7 @@ class CaseBaselineTests(unittest.TestCase):
                 "location": "1.1",
                 "rule": "规则",
                 "status": "已覆盖",
-                "case_ids": ["TC-A-001", "TC-A-002", "TC-A-003"],
+                "case_ids": ["TC-AA-001", "TC-AA-002", "TC-AA-003"],
             }
         ]
         renumber_cases(cases, entries)
@@ -2361,40 +2465,6 @@ class CaseBaselineTests(unittest.TestCase):
         self.assertFalse(
             any("不包含正向/反向" in warning for warning in warnings), warnings
         )
-
-    def test_merge_duplicate_entries_only_collapses_the_same_id(self):
-        entries = [
-            {
-                "id": "TRACE-1",
-                "source": "s",
-                "location": "l",
-                "rule": "r",
-                "status": "已覆盖",
-                "case_ids": ["TC-1"],
-            },
-            {
-                "id": "TRACE-2",
-                "source": "s",
-                "location": "l",
-                "rule": "r",
-                "status": "已覆盖",
-                "case_ids": ["TC-2"],
-            },
-            {
-                "id": "TRACE-Q1",
-                "source": "s",
-                "location": "q",
-                "status": "待确认",
-                "issue": "i",
-                "assumption": "a",
-                "question": "q",
-            },
-        ]
-        warnings: list[str] = []
-        merged = _merge_duplicate_entries(entries, warnings)
-        self.assertEqual([entry["id"] for entry in merged], ["TRACE-1", "TRACE-2", "TRACE-Q1"])
-        self.assertNotIn("case_ids", merged[2])
-        self.assertEqual(warnings, [])
 
     def test_markdown_round_trip_preserves_core_fields(self):
         ir = normalize_baseline(valid_ir())
@@ -2510,8 +2580,8 @@ class CaseBaselineTests(unittest.TestCase):
     def test_excel_titles_with_bracket_tags_and_hyphens_round_trip_without_loss(self):
         ir = valid_ir()
         templates = (
-            ("TC-ZC-001", "[GET] 查询列表"),
-            ("TC-ZC-002", "[登录]_场景1"),
+            ("TC-ZC-001", "查询列表 [GET]"),
+            ("TC-ZC-002", "场景1 [登录]"),
             ("TC-ZC-003", "手机号-边界-场景"),
         )
         cases = []
@@ -2532,7 +2602,7 @@ class CaseBaselineTests(unittest.TestCase):
 
         self.assertEqual(
             rendered_titles,
-            ["[注册模块] [GET] 查询列表", "[注册模块] [登录]_场景1", "[注册模块] 手机号-边界-场景"],
+            ["[注册模块] 查询列表 [GET]", "[注册模块] 场景1 [登录]", "[注册模块] 手机号-边界-场景"],
         )
         self.assertEqual(errors, [])
         self.assertEqual([case["module"] for case in parsed["cases"]], ["注册模块"] * 3)
@@ -2813,11 +2883,11 @@ class CaseBaselineTests(unittest.TestCase):
 
 
 def bracketed_ir() -> dict:
-    """Same module, titles whose first bracket differs per case."""
+    """Same module, titles carrying different bracket tags outside the leading position."""
     ir = valid_ir()
     base = ir["cases"][0]
     cases = []
-    for index, title in enumerate(("[登录]_场景1", "[风控]_场景2", "[登录]_场景3"), start=1):
+    for index, title in enumerate(("场景1 [登录]", "场景2 [风控]", "场景3 [登录]"), start=1):
         case = deepcopy(base)
         case.update(
             {"id": f"TC-CS-{index:03d}", "module": "用户中心", "group": "", "title": title}
@@ -3094,6 +3164,30 @@ class ReviewFixTests(unittest.TestCase):
             code, _, _, excel = self._render(Path(directory), bracketed_ir())
             self.assertEqual(code, 0)
             self.assertEqual(validate_excel_file(excel), [])
+
+    def test_render_rejects_leading_bracket_titles(self):
+        ir = valid_ir()
+        ir["cases"][0]["title"] = "[登录]_场景1"
+        with tempfile.TemporaryDirectory() as directory:
+            directory_path = Path(directory)
+            baseline = directory_path / "ir.json"
+            self._write_ir(baseline, ir)
+            stderr = io.StringIO()
+            with redirect_stderr(stderr):
+                code = render_cases_main(
+                    [
+                        "--baseline",
+                        str(baseline),
+                        "--markdown",
+                        str(directory_path / "cases.md"),
+                        "--excel",
+                        str(directory_path / "cases.xlsx"),
+                    ]
+                )
+            self.assertEqual(code, 1)
+            self.assertIn("不得以方括号标记“[登录]”开头", stderr.getvalue())
+            self.assertFalse((directory_path / "cases.md").exists())
+            self.assertFalse((directory_path / "cases.xlsx").exists())
 
     def test_merge_does_not_resurrect_deleted_fields(self):
         text = render_markdown(normalize_baseline(valid_ir()))
@@ -5266,11 +5360,35 @@ class IdCommandGuardTests(unittest.TestCase):
             with self.subTest(expected=expected):
                 self._assert_blocked(mutate, expected)
 
+    def test_renumber_rejects_non_standard_case_ids(self):
+        ir = interleaved_ir()
+        ir["cases"][0]["id"] = "CUSTOM"
+        with tempfile.TemporaryDirectory() as directory:
+            baseline = self._write(Path(directory), ir)
+            digest = hashlib.sha256(baseline.read_bytes()).hexdigest()
+            code, _, stderr = self._run(["renumber", "--baseline", str(baseline)])
+            self.assertEqual(code, 1)
+            self.assertIn("不符合格式", stderr)
+            self.assertEqual(hashlib.sha256(baseline.read_bytes()).hexdigest(), digest)
+
+    def test_assign_ids_rejects_malformed_id_prefix(self):
+        ir = valid_ir()
+        ir["cases"][0]["id"] = "TC-NEW"
+        with tempfile.TemporaryDirectory() as directory:
+            baseline = self._write(Path(directory), ir)
+            digest = hashlib.sha256(baseline.read_bytes()).hexdigest()
+            code, _, stderr = self._run(
+                ["assign-ids", "--baseline", str(baseline), "--id-prefix", "BAD"]
+            )
+            self.assertEqual(code, 1)
+            self.assertIn("id-prefix", stderr)
+            self.assertEqual(hashlib.sha256(baseline.read_bytes()).hexdigest(), digest)
+
     def test_renumber_single_prefix_uses_tree_order_and_prints_changes(self):
         ir = interleaved_ir()
-        ir["cases"][0]["id"] = "FOO-7"
-        ir["cases"][1]["id"] = "BAR-3"
-        ir["cases"][2]["id"] = "FOO-9"
+        ir["cases"][0]["id"] = "TC-FO-007"
+        ir["cases"][1]["id"] = "TC-BA-003"
+        ir["cases"][2]["id"] = "TC-FO-009"
         with tempfile.TemporaryDirectory() as directory:
             baseline = self._write(Path(directory), ir)
             code, stdout, _ = self._run(
@@ -5278,9 +5396,9 @@ class IdCommandGuardTests(unittest.TestCase):
             )
             self.assertEqual(code, 0)
             self.assertIn("已重排 3 条用例 ID，变更 3 条。", stdout)
-            self.assertIn("FOO-7 -> TC-ZC-001", stdout)
-            self.assertIn("FOO-9 -> TC-ZC-002", stdout)
-            self.assertIn("BAR-3 -> TC-ZC-003", stdout)
+            self.assertIn("TC-FO-007 -> TC-ZC-001", stdout)
+            self.assertIn("TC-FO-009 -> TC-ZC-002", stdout)
+            self.assertIn("TC-BA-003 -> TC-ZC-003", stdout)
             written = json.loads(baseline.read_text(encoding="utf-8"))
 
             code, stdout, _ = self._run(
@@ -5298,40 +5416,21 @@ class IdCommandGuardTests(unittest.TestCase):
 
     def test_renumber_multi_prefix_counts_each_prefix_by_tree_order(self):
         ir = interleaved_ir()
-        ir["cases"][0]["id"] = "TC-A-005"
-        ir["cases"][1]["id"] = "TC-B-009"
-        ir["cases"][2]["id"] = "TC-A-002"
+        ir["cases"][0]["id"] = "TC-AA-005"
+        ir["cases"][1]["id"] = "TC-BB-009"
+        ir["cases"][2]["id"] = "TC-AA-002"
         with tempfile.TemporaryDirectory() as directory:
             baseline = self._write(Path(directory), ir)
             code, stdout, _ = self._run(["renumber", "--baseline", str(baseline)])
             self.assertEqual(code, 0)
             self.assertIn("已重排 3 条用例 ID，变更 2 条。", stdout)
-            self.assertIn("TC-A-005 -> TC-A-001", stdout)
-            self.assertIn("TC-B-009 -> TC-B-001", stdout)
-            self.assertNotIn("TC-A-002 ->", stdout)
+            self.assertIn("TC-AA-005 -> TC-AA-001", stdout)
+            self.assertIn("TC-BB-009 -> TC-BB-001", stdout)
+            self.assertNotIn("TC-AA-002 ->", stdout)
             written = json.loads(baseline.read_text(encoding="utf-8"))
         self.assertEqual(
             [case["id"] for case in written["cases"]],
-            ["TC-A-001", "TC-A-002", "TC-B-001"],
-        )
-
-    def test_renumber_folds_non_numeric_id_into_default_prefix(self):
-        ir = interleaved_ir()
-        ir["cases"][0]["id"] = "CUSTOM"
-        ir["cases"][1]["id"] = "TC-ZC-002"
-        ir["cases"][2]["id"] = "TC-ZC-003"
-        with tempfile.TemporaryDirectory() as directory:
-            baseline = self._write(Path(directory), ir)
-            code, stdout, _ = self._run(["renumber", "--baseline", str(baseline)])
-            self.assertEqual(code, 0)
-            self.assertIn("已重排 3 条用例 ID，变更 3 条。", stdout)
-            self.assertIn("CUSTOM -> TC-ZC-001", stdout)
-            self.assertIn("TC-ZC-003 -> TC-ZC-002", stdout)
-            self.assertIn("TC-ZC-002 -> TC-ZC-003", stdout)
-            written = json.loads(baseline.read_text(encoding="utf-8"))
-        self.assertEqual(
-            [case["id"] for case in written["cases"]],
-            ["TC-ZC-001", "TC-ZC-002", "TC-ZC-003"],
+            ["TC-AA-001", "TC-AA-002", "TC-BB-001"],
         )
 
     def test_assign_ids_rejects_duplicate_and_invalid_ids(self):
@@ -5406,14 +5505,6 @@ class IdCommandGuardTests(unittest.TestCase):
 
     def test_render_assign_ids_hints_nothing_when_no_id_assigned(self):
         code, stderr = self._render_assign_ids(valid_ir())
-        self.assertEqual(code, 0)
-        self.assertNotIn("本次渲染分配了新 ID", stderr)
-
-    def test_render_assign_ids_ignores_falsy_non_placeholder_id(self):
-        ir = valid_ir()
-        ir["cases"][0]["id"] = 0
-        ir["traceability"][0]["case_ids"] = ["0"]
-        code, stderr = self._render_assign_ids(ir)
         self.assertEqual(code, 0)
         self.assertNotIn("本次渲染分配了新 ID", stderr)
 
@@ -5967,13 +6058,20 @@ class StageThreeCliWriteBackTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / "ir.json"
             raw = valid_ir_two_cases()
-            raw["cases"][0].update(id="OLD-9", module="模块甲", group="第二组")
-            raw["cases"][1].update(id="NEW-7", module="模块乙", group="第一组")
+            raw["cases"][0].update(id="TC-OL-009", module="模块甲", group="第二组")
+            raw["cases"][1].update(id="TC-NE-007", module="模块乙", group="第一组")
             third = deepcopy(raw["cases"][0])
-            third.update(id="LEGACY", module="模块甲", group="第一组", title="额外旧格式用例")
+            third.update(
+                id="TC-LE-001", module="模块甲", group="第一组", title="额外旧格式用例"
+            )
             raw["cases"].append(third)
             raw["meta"].pop("title")
-            raw["traceability"][0]["case_ids"] = [" OLD-9 ", "LEGACY ", " NEW-7 ", "OLD-9"]
+            raw["traceability"][0]["case_ids"] = [
+                " TC-OL-009 ",
+                "TC-LE-001 ",
+                " TC-NE-007 ",
+                "TC-OL-009",
+            ]
             original_cases = deepcopy(raw["cases"])
             original_meta = deepcopy(raw["meta"])
             original_trace = deepcopy(raw["traceability"])
@@ -5997,7 +6095,9 @@ class StageThreeCliWriteBackTests(unittest.TestCase):
             expected_trace_raw = original_trace[0]
             expected_trace_raw["case_ids"] = expected_trace[0]["case_ids"]
             self.assertEqual(saved["traceability"][0], expected_trace_raw)
-            self.assertEqual(set(expected_mapping), {"OLD-9", "NEW-7", "LEGACY"})
+            self.assertEqual(
+                set(expected_mapping), {"TC-OL-009", "TC-NE-007", "TC-LE-001"}
+            )
 
     def test_renumber_does_not_inject_omitted_case_ids(self):
         with tempfile.TemporaryDirectory() as d:
@@ -6015,14 +6115,14 @@ class StageThreeCliWriteBackTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / "ir.json"
             raw = valid_ir_two_cases()
-            raw["cases"][0]["id"] = "OLD-8"
-            raw["cases"][1]["id"] = "NEW-4"
+            raw["cases"][0]["id"] = "TC-OL-008"
+            raw["cases"][1]["id"] = "TC-NE-004"
             covered = raw["traceability"][0]
-            covered["case_ids"] = [" OLD-8 ", " NEW-4 ", "OLD-8"]
+            covered["case_ids"] = [" TC-OL-008 ", " TC-NE-004 ", "TC-OL-008"]
             pending = {
                 "id": "TRACE-Q01",
                 "status": "待确认",
-                "case_ids": [" OLD-8 "],
+                "case_ids": [" TC-OL-008 "],
             }
             raw["traceability"] = {covered["id"]: covered, pending["id"]: pending}
             self._write_raw(path, raw)
@@ -6031,10 +6131,10 @@ class StageThreeCliWriteBackTests(unittest.TestCase):
             saved = json.loads(path.read_text(encoding="utf-8"))
             self.assertEqual(
                 saved["traceability"]["TRACE-REG-001"]["case_ids"],
-                ["OLD-001", "NEW-001"],
+                ["TC-OL-001", "TC-NE-001"],
             )
             self.assertEqual(
-                saved["traceability"]["TRACE-Q01"]["case_ids"], [" OLD-8 "]
+                saved["traceability"]["TRACE-Q01"]["case_ids"], [" TC-OL-008 "]
             )
 
 
@@ -7166,7 +7266,7 @@ class XMindStageThreeCoverageTests(unittest.TestCase):
             case = deepcopy(base)
             case.update(
                 {
-                    "id": f"TC-ZF:FK-00{index}",
+                    "id": f"TC-ZF-00{index}",
                     "module": "支付:风控",
                     "group": "校验:规则",
                     "title": f"冒号路径用例{suffix}",
