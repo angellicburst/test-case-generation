@@ -116,10 +116,12 @@ def _build_case_topic(
         case["traceability_refs"],
         key=lambda ref: trace_order.get(ref, default_order),
     )
-    labels = [case["type"], case["priority"]]
-    if case["design_method"]:
-        labels.append(case["design_method"])
-    labels.append(f"追溯: {', '.join(sorted_refs)}")
+    labels = [
+        case["type"],
+        case["priority"],
+        case["design_method"],
+        f"追溯: {', '.join(sorted_refs)}",
+    ]
 
     field_topics: list[dict[str, Any]] = []
     for label, key, required in XMIND_FIELDS:
@@ -316,7 +318,7 @@ def build_xmind_files(
     """Build the ordered ``.xmind`` archive entries for ``ir``."""
     if include_legacy_xml:
         raise NotImplementedError("当前版本暂未启用 XMind 8 content.xml 双写扩展")
-    errors = validate_baseline(ir, require_design_method=False)
+    errors = validate_baseline(ir, require_design_method=True)
     if errors:
         raise ValueError("IR 校验失败:\n" + "\n".join(errors))
     payload = normalize_baseline(ir)
@@ -429,7 +431,7 @@ def main(argv: list[str] | None = None) -> int:
     committed = False
     try:
         raw = load_baseline_raw(args.baseline)
-        ir, errors, warnings = prepare_render_ir(raw, require_design_method=False)
+        ir, errors, warnings = prepare_render_ir(raw, require_design_method=True)
         if errors:
             print("\n".join(errors), file=sys.stderr)
             return 1

@@ -498,7 +498,9 @@ def validate_baseline(
 
         if require_design_method:
             if not case["design_method"]:
-                errors.append(f"{label}（{case_id}）缺少 design_method，生成 Excel 时必须填写。")
+                errors.append(
+                    f"{label}（{case_id}）缺少 design_method，生成 Excel/XMind 时必须填写。"
+                )
             elif case["design_method"] not in ALLOWED_DESIGN_METHODS:
                 errors.append(
                     f"{label}（{case_id}）的 design_method 必须为 "
@@ -599,6 +601,32 @@ TRACE_COMPARE_FIELDS = ("source", "location", "rule", "issue", "assumption", "qu
 def _short(value: Any, limit: int = 40) -> str:
     text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
     return text if len(text) <= limit else text[:limit] + "…"
+
+
+META_NOTE_FIELDS = (("coverage", "覆盖范围"), ("notes", "补充说明"))
+
+
+def describe_meta_notes_differences(
+    base: Any,
+    other: Any,
+    base_label: str = "Markdown",
+    other_label: str = "Excel",
+) -> list[str]:
+    """Compare root notes (coverage/notes), which ``describe_ir_differences`` skips."""
+    if not isinstance(base, dict) or not isinstance(other, dict):
+        return []
+    base_meta = normalize_meta(base.get("meta"))
+    other_meta = normalize_meta(other.get("meta"))
+    errors: list[str] = []
+    for field, label in META_NOTE_FIELDS:
+        base_value = base_meta[field]
+        other_value = other_meta[field]
+        if base_value != other_value:
+            errors.append(
+                f"根备注{label}不一致：{base_label}={_short(base_value)}，"
+                f"{other_label}={_short(other_value)}。"
+            )
+    return errors
 
 
 def _trace_signature(
@@ -1382,6 +1410,7 @@ def parse_markdown_text(
     malformed_occupied_modules: set[int] = set()
     malformed_occupied_groups: set[int] = set()
     malformed_case_detected = False
+    seen_ungrouped_in_module = False
     current_module_line: int | None = None
     current_group_line: int | None = None
     title_line_no: int | None = None
@@ -1430,6 +1459,7 @@ def parse_markdown_text(
                 continue
             module = node_text.strip()
             group = ""
+            seen_ungrouped_in_module = False
             module_nodes.append((module, line_no))
             current_module_line = line_no
             current_group_line = None
@@ -1438,6 +1468,10 @@ def parse_markdown_text(
         if indent == 2 and not node_text.startswith("["):
             if not module:
                 errors.append(f"第 {line_no} 行：分组之前缺少功能模块节点。")
+            elif seen_ungrouped_in_module:
+                errors.append(
+                    f"第 {line_no} 行：模块“{module}”下的无分组用例必须排在具名子模块之后。"
+                )
             group = node_text.strip()
             group_nodes.append((group, line_no))
             current_group_line = line_no
@@ -1518,6 +1552,8 @@ def parse_markdown_text(
                 f"第 {line_no} 行：用例缩进为 4 个空格但之前缺少分组节点（无分组时应缩进 2 个空格）。"
             )
         case_group = group if indent == 4 else ""
+        if indent == 2 and module:
+            seen_ungrouped_in_module = True
         if case_title != case_title.strip():
             errors.append(f"第 {line_no} 行：用例标题不得包含首尾空白。")
         title_hit = CASE_ID_IN_TITLE_PATTERN.search(case_title)
@@ -2113,9 +2149,9 @@ def _parse_xmind_case_labels(
     label_list = _expect_list(labels, f"{context}的 labels ", errors)
     if label_list is None:
         return empty
-    if len(label_list) not in (3, 4):
+    if len(label_list) != 4:
         errors.append(
-            f"{context}的 labels 长度必须为 3 或 4，实际为 {len(label_list)}。"
+            f"{context}的 labels 长度必须为 4，实际为 {len(label_list)}。"
         )
         return empty
     if any(not isinstance(item, str) for item in label_list):
@@ -2123,8 +2159,8 @@ def _parse_xmind_case_labels(
         return empty
 
     case_type, priority = label_list[0], label_list[1]
-    design_method = label_list[2] if len(label_list) == 4 else ""
-    trace_label = label_list[-1]
+    design_method = label_list[2]
+    trace_label = label_list[3]
     if case_type not in ALLOWED_CASE_TYPES:
         errors.append(
             f"{context}的 labels 第 1 项必须为 {'、'.join(ALLOWED_CASE_TYPES)} 之一。"
@@ -2133,7 +2169,7 @@ def _parse_xmind_case_labels(
         errors.append(
             f"{context}的 labels 第 2 项必须为 {'、'.join(ALLOWED_PRIORITIES)} 之一。"
         )
-    if design_method and design_method not in ALLOWED_DESIGN_METHODS:
+    if design_method not in ALLOWED_DESIGN_METHODS:
         errors.append(
             f"{context}的 labels 第 3 项必须为 {'、'.join(ALLOWED_DESIGN_METHODS)} 之一。"
         )
@@ -2506,11 +2542,15 @@ def _parse_xmind_traceability_sheet(
             if not value:
                 errors.append(f"追溯条目“{trace_id}”的“{prefix.strip()}”不能为空。")
             if key == "case_ids":
-                entry[key] = [
-                    item.strip()
-                    for item in re.split(r"[,，]", value)
-                    if item.strip()
-                ]
+                if not value:
+                    entry[key] = []
+                    continue
+                case_ids, case_id_errors = parse_trace_id_list(value)
+                errors.extend(
+                    f"追溯条目“{trace_id}”的“{prefix.strip()}”：{message}"
+                    for message in case_id_errors
+                )
+                entry[key] = case_ids
             else:
                 entry[key] = value
         entry["status"] = status

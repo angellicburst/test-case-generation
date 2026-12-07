@@ -59,6 +59,7 @@ from validate_excel_cases import main as validate_excel_main  # noqa: E402
 from validate_excel_cases import validate_excel_file  # noqa: E402
 from validate_markdown_lists import fix, validate  # noqa: E402
 from validate_markdown_lists import main as validate_markdown_main  # noqa: E402
+import validate_markdown_lists  # noqa: E402
 import validation_utils  # noqa: E402
 import validate_traceability_bundle  # noqa: E402
 from validate_traceability_bundle import main as validate_bundle_main  # noqa: E402
@@ -918,6 +919,119 @@ class MarkdownV2Tests(unittest.TestCase):
     def test_cli_missing_file(self):
         self.assertEqual(validate_markdown_main([str(ROOT / "不存在.md")]), 1)
 
+    @staticmethod
+    def _case_block(
+        indent: int,
+        title: str,
+        case_id: str,
+        trace_id: str,
+        test_data: str | None = None,
+    ) -> str:
+        pad = " " * indent
+        lines = [
+            f"{pad}- [ ] [功能测试] 正向-{title}-P0",
+            "",
+            f"{pad}  > [{case_id}] 追溯: {trace_id}",
+            "",
+            f"{pad}  - 前置操作",
+            "",
+            f"{pad}    - 用户未注册。",
+            "",
+        ]
+        if test_data is not None:
+            lines += [f"{pad}  - 测试数据", "", f"{pad}    - {test_data}", ""]
+        lines += [
+            f"{pad}  - 测试步骤",
+            "",
+            f"{pad}    - 提交注册。",
+            "",
+            f"{pad}  - 预期结果",
+            "",
+            f"{pad}    - 注册成功。",
+            "",
+        ]
+        return "\n".join(lines) + "\n"
+
+    @staticmethod
+    def _table_doc(
+        count: int, tree: str, trace_rows: list[tuple[str, str]]
+    ) -> str:
+        rows = "".join(
+            f"| {trace_id} | 注册需求.md | 1.1 手机号 | 规则 {trace_id} | {case_id} |\n"
+            for trace_id, case_id in trace_rows
+        )
+        return (
+            "# 测试用例 - 2026-11-24 - [注册]\n\n"
+            f"> 用例数量: 用例 {count} 条\n\n"
+            + tree
+            + "## 需求追溯\n\n### 需求追溯表\n\n"
+            "| 追溯 ID | 来源 | 定位 | 规则 | 关联用例 |\n"
+            "| :--- | :--- | :--- | :--- | :--- |\n"
+            + rows
+        )
+
+    def test_cli_rejects_ungrouped_cases_before_named_submodule(self):
+        tree = (
+            "- [ ] 注册模块\n\n"
+            + self._case_block(2, "无分组用例", "TC-ZC-001", "TRACE-REG-001")
+            + "  - [ ] 子模块\n\n"
+            + self._case_block(4, "分组用例", "TC-ZC-002", "TRACE-REG-002")
+        )
+        text = self._table_doc(
+            2,
+            tree,
+            [("TRACE-REG-001", "TC-ZC-001"), ("TRACE-REG-002", "TC-ZC-002")],
+        )
+        errors = validate(text)
+        self.assertTrue(
+            any("无分组用例必须排在具名子模块之后" in error for error in errors),
+            errors,
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "cases.md"
+            path.write_text(text, encoding="utf-8")
+            stderr = io.StringIO()
+            with redirect_stderr(stderr), redirect_stdout(io.StringIO()):
+                code = validate_markdown_main([str(path)])
+            self.assertEqual(code, 1)
+            self.assertIn("无分组用例必须排在具名子模块之后", stderr.getvalue())
+
+    def test_cli_prints_structure_warnings_and_still_passes(self):
+        tree = (
+            "- [ ] 注册模块\n\n"
+            + "  - [ ] 注册模块\n\n"
+            + self._case_block(
+                4,
+                "同名分组用例",
+                "TC-ZC-001",
+                "TRACE-REG-001",
+                test_data="无。",
+            )
+        )
+        text = self._table_doc(1, tree, [("TRACE-REG-001", "TC-ZC-001")])
+        errors, warnings = validate_markdown_lists.validate_with_warnings(text)
+        self.assertEqual(errors, [])
+        self.assertTrue(any("同名分组" in warning for warning in warnings), warnings)
+        self.assertTrue(any("占位词" in warning for warning in warnings), warnings)
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "cases.md"
+            path.write_text(text, encoding="utf-8")
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with redirect_stderr(stderr), redirect_stdout(stdout):
+                code = validate_markdown_main(["--path", str(path)])
+            self.assertEqual(code, 0)
+            self.assertIn("提示：", stderr.getvalue())
+            self.assertIn("同名分组", stderr.getvalue())
+            self.assertIn("占位词", stderr.getvalue())
+            self.assertIn("Markdown 校验通过", stdout.getvalue())
+
+            with redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()):
+                with self.assertRaises(SystemExit) as context:
+                    validate_markdown_main([str(path), "--path", str(path)])
+            self.assertEqual(context.exception.code, 2)
+
 
 class TraceabilityAndBaselineTests(unittest.TestCase):
     COVERED = {
@@ -1222,6 +1336,107 @@ class ExcelV2Tests(unittest.TestCase):
             lambda workbook: workbook["生成说明"].__setitem__("C2", "多余"),
             "只允许 A–B 两列",
         )
+
+    def test_case_list_cells_require_plain_single_or_numbered_multi(self):
+        self._assert_error(
+            lambda workbook: workbook["测试用例"].__setitem__("G3", "1. 已登录"),
+            "仅 1 项时不得带编号前缀",
+        )
+        self._assert_error(
+            lambda workbook: workbook["测试用例"].__setitem__(
+                "I3", "1. 填写表单\n3. 提交表单"
+            ),
+            "第 2 行编号必须为“2. ”",
+        )
+        self._assert_error(
+            lambda workbook: workbook["测试用例"].__setitem__(
+                "J3", "提示成功\n列表刷新"
+            ),
+            "第 1 行必须以“1. ”编号开头",
+        )
+
+    def test_case_count_cell_must_be_text(self):
+        self._assert_error(
+            lambda workbook: workbook["生成说明"].__setitem__("B4", 1),
+            "“用例数量”必须为纯文本",
+        )
+
+    def test_main_rejects_list_markers_and_numeric_count(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "cases.xlsx"
+            save_workbook_atomic(build_workbook_from_ir(valid_ir()), path)
+            workbook = load_workbook(path)
+            workbook["测试用例"]["K3"] = "1. 删除本次注册的账号。"
+            workbook["生成说明"]["B4"] = 1
+            workbook.save(path)
+            stderr = io.StringIO()
+            with redirect_stderr(stderr), redirect_stdout(io.StringIO()):
+                code = validate_excel_main([str(path)])
+            self.assertEqual(code, 1)
+            self.assertIn("仅 1 项时不得带编号前缀", stderr.getvalue())
+            self.assertIn("“用例数量”必须为纯文本", stderr.getvalue())
+
+    def test_baseline_comparison_covers_notes_sheet_name_and_cli(self):
+        ir = valid_ir()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "cases.xlsx"
+            baseline = root / "ir.json"
+            save_workbook_atomic(build_workbook_from_ir(ir), path)
+            baseline.write_text(json.dumps(ir, ensure_ascii=False), encoding="utf-8")
+
+            self.assertEqual(validate_excel_file(path, baseline=ir), [])
+            self.assertEqual(
+                validate_excel_main(
+                    [str(path), "--baseline", str(baseline)]
+                ),
+                0,
+            )
+
+            tampered = deepcopy(ir)
+            tampered["meta"]["notes"] = "被改写的补充说明"
+            errors = validate_excel_file(path, baseline=tampered)
+            self.assertTrue(
+                any("根备注补充说明不一致" in error for error in errors), errors
+            )
+
+            renamed = deepcopy(ir)
+            renamed["meta"]["sheet_name"] = "自定义表"
+            errors = validate_excel_file(path, baseline=renamed)
+            self.assertTrue(
+                any("缺少名为“自定义表”" in error for error in errors), errors
+            )
+            self.assertEqual(
+                validate_excel_file(path, sheet_name="测试用例", baseline=renamed),
+                [],
+            )
+
+            with redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()):
+                with self.assertRaises(SystemExit) as context:
+                    validate_excel_main([str(path), "--path", str(path)])
+            self.assertEqual(context.exception.code, 2)
+
+    def test_baseline_comparison_rejects_coverage_drift_and_case_order(self):
+        ir = valid_ir_two_cases()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "cases.xlsx"
+            save_workbook_atomic(build_workbook_from_ir(ir), path)
+            self.assertEqual(validate_excel_file(path, baseline=ir), [])
+
+            coverage_drift = deepcopy(ir)
+            coverage_drift["meta"]["coverage"] = "覆盖全部流程"
+            errors = validate_excel_file(path, baseline=coverage_drift)
+            self.assertTrue(
+                any("根备注覆盖范围不一致" in error for error in errors), errors
+            )
+
+            reordered = deepcopy(ir)
+            reordered["cases"] = list(reversed(reordered["cases"]))
+            errors = validate_excel_file(path, baseline=reordered)
+            self.assertTrue(
+                any("用例顺序不一致" in error for error in errors), errors
+            )
 
     def test_info_sheet_requires_fixed_order_and_rejects_unknown_rows(self):
         self._assert_error(
@@ -3534,6 +3749,61 @@ class ValidationUtilsTests(unittest.TestCase):
         self.assertEqual(format_excel_multiline(["只有一条"]), "只有一条")
         self.assertEqual(format_excel_multiline(["甲", "乙"]), "1. 甲\n2. 乙")
         self.assertEqual(format_excel_multiline(["甲", None, "乙"]), "1. 甲\n2. 乙")
+
+    def test_validate_excel_multiline_format_accepts_plain_and_numbered_cells(self):
+        validate = validation_utils.validate_excel_multiline_format
+        for value in (None, "", "仅一项", "-1+1", "1.5 秒", "1. 甲\n2. 乙", ["仅一项"]):
+            with self.subTest(value=value):
+                self.assertEqual(validate(value), [])
+
+    def test_validate_excel_multiline_format_rejects_markers_and_gaps(self):
+        validate = validation_utils.validate_excel_multiline_format
+        self.assertTrue(
+            any("仅 1 项时不得带编号前缀" in error for error in validate("1. 仅一项"))
+        )
+        gaps = validate("1. 甲\n3. 丙")
+        self.assertTrue(any("第 2 行编号必须为“2. ”" in error for error in gaps), gaps)
+        unnumbered = validate("甲\n乙")
+        self.assertTrue(
+            any("第 1 行必须以“1. ”编号开头" in error for error in unnumbered),
+            unnumbered,
+        )
+        self.assertEqual(validate("\n\n"), [])
+
+    def test_validate_excel_multiline_format_rejects_prefix_only_and_bodyless_lines(
+        self,
+    ):
+        validate = validation_utils.validate_excel_multiline_format
+        for value in ("1.", "1. ", "1.    "):
+            with self.subTest(single=value):
+                errors = validate(value)
+                self.assertTrue(
+                    any("仅 1 项时不得带编号前缀" in error for error in errors),
+                    errors,
+                )
+
+        bodyless = validate("1. 甲\n2. ")
+        self.assertTrue(
+            any("第 2 行“2. ”后的正文不能为空" in error for error in bodyless),
+            bodyless,
+        )
+        self.assertFalse(
+            any("必须以“2. ”编号开头" in error for error in bodyless), bodyless
+        )
+
+        leading_zeros = validate("01. 甲\n02. 乙")
+        self.assertTrue(
+            any("第 1 行编号必须为“1. ”" in error for error in leading_zeros),
+            leading_zeros,
+        )
+        self.assertTrue(
+            any("第 2 行编号必须为“2. ”" in error for error in leading_zeros),
+            leading_zeros,
+        )
+
+        self.assertEqual(validate("1. 甲\n2. 乙"), [])
+        self.assertEqual(validate("1.5 秒"), [])
+        self.assertEqual(validate("-1+1"), [])
 
     def test_md_table_cells_escape_and_split_pipes(self):
         self.assertEqual(escape_md_table_cell("a|b"), "a\\|b")
@@ -6433,7 +6703,7 @@ class TreeHierarchyV3Tests(unittest.TestCase):
             ]
             self.assertEqual(ids, ["TC-V3-003", "TC-V3-002", "TC-V3-001"])
 
-    def test_baseline_markdown_order_is_relaxed_for_manual_order(self):
+    def test_baseline_markdown_order_is_relaxed_except_ungrouped_cases(self):
         ir = self._build_ir(
             [
                 ("M", "同组", "功能测试", "功能一"),
@@ -6553,7 +6823,13 @@ class TreeHierarchyV3Tests(unittest.TestCase):
             + "## 需求追溯"
             + scenario_c_trace
         )
-        self.assertEqual(validate(scenario_c_text, scenario_c), [])
+        self.assertTrue(
+            any(
+                "无分组用例必须排在具名子模块之后" in error
+                for error in validate(scenario_c_text, scenario_c)
+            ),
+            validate(scenario_c_text, scenario_c),
+        )
 
     def test_markdown_excel_order_gate_and_ungrouped_trace_rank(self):
         ir = self._build_ir(
@@ -7758,7 +8034,24 @@ class XMindStageThreeCoverageTests(unittest.TestCase):
                 lambda content: case_topic(content).__setitem__(
                     "labels", case_topic(content)["labels"][:2]
                 ),
-                "labels 长度必须为 3 或 4",
+                "labels 长度必须为 4",
+            ),
+            (
+                "labels 3 项旧格式",
+                lambda content: case_topic(content).__setitem__(
+                    "labels",
+                    [
+                        case_topic(content)["labels"][0],
+                        case_topic(content)["labels"][1],
+                        case_topic(content)["labels"][3],
+                    ],
+                ),
+                "labels 长度必须为 4，实际为 3",
+            ),
+            (
+                "labels 缺设计方法",
+                lambda content: case_topic(content)["labels"].__setitem__(2, ""),
+                "labels 第 3 项必须为",
             ),
             (
                 "labels[0] 非枚举",
@@ -7818,6 +8111,71 @@ class XMindStageThreeCoverageTests(unittest.TestCase):
                     any(expected in error for error in errors),
                     f"{label}: {errors}",
                 )
+
+    # 12b. 关联用例列：尾逗号、空项、重复项
+    def test_trace_link_rejects_trailing_empty_and_duplicate_ids(self):
+        def set_link(link_text: str):
+            def mutate(content: dict) -> None:
+                entry = self._attached(content[1]["rootTopic"])[0]
+                for child in self._attached(entry):
+                    if child["title"].startswith("关联用例: "):
+                        child["title"] = f"关联用例: {link_text}"
+                        return
+                self.fail("未找到关联用例子叶")
+
+            return mutate
+
+        variants = [
+            ("尾逗号", "TC-ZC-001,", "空项"),
+            ("中间空项", "TC-ZC-001, ,TC-ZC-002", "空项"),
+            ("重复项", "TC-ZC-001, TC-ZC-001", "重复"),
+        ]
+        for label, link_text, expected in variants:
+            with self.subTest(label=label):
+                files = build_xmind_files(valid_ir())
+                content = json.loads(files["content.json"])
+                set_link(link_text)(content)
+                mutated = {
+                    **files,
+                    "content.json": json.dumps(
+                        content, ensure_ascii=False
+                    ).encode("utf-8"),
+                }
+                _parsed, errors = self._validate_entries(mutated)
+                self.assertTrue(
+                    any(expected in error for error in errors),
+                    f"{label}: {errors}",
+                )
+
+    # 12c. design_method 必填 + labels 固定 4 项
+    def test_xmind_requires_design_method_and_four_labels(self):
+        files = build_xmind_files(valid_ir())
+        content = json.loads(files["content.json"])
+        case_topic = self._case_topic(content)
+        self.assertEqual(len(case_topic["labels"]), 4)
+        self.assertEqual(case_topic["labels"][2], "等价类划分")
+
+        missing = valid_ir()
+        missing["cases"][0]["design_method"] = ""
+        with self.assertRaises(ValueError) as context:
+            build_xmind_files(missing)
+        self.assertIn("design_method", str(context.exception))
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            baseline = root / "ir.json"
+            baseline.write_text(
+                json.dumps(missing, ensure_ascii=False), encoding="utf-8"
+            )
+            output = root / "case.xmind"
+            stderr = io.StringIO()
+            with redirect_stderr(stderr), redirect_stdout(io.StringIO()):
+                code = render_xmind_cases.main(
+                    ["--baseline", str(baseline), "--output", str(output)]
+                )
+            self.assertEqual(code, 1)
+            self.assertIn("design_method", stderr.getvalue())
+            self.assertFalse(output.exists())
 
 
 class XMindOrchestrationCoverageTests(unittest.TestCase):
@@ -7891,6 +8249,61 @@ class XMindOrchestrationCoverageTests(unittest.TestCase):
                     validate_bundle_main(["--coverage-only", "--xmind", str(xmind)])
             self.assertEqual(context.exception.code, 2)
 
+    def test_bundle_rejects_excel_xmind_notes_drift(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            _markdown, excel, xmind = self._render_three(root)
+            self.assertEqual(
+                validate_bundle(excel_path=excel, xmind_path=xmind), []
+            )
+
+            workbook = load_workbook(excel)
+            workbook["生成说明"]["B6"] = "被改写的补充说明"
+            workbook.save(excel)
+
+            stderr = io.StringIO()
+            with redirect_stderr(stderr), redirect_stdout(io.StringIO()):
+                code = validate_bundle_main(
+                    ["--excel", str(excel), "--xmind", str(xmind)]
+                )
+            self.assertEqual(code, 1)
+            self.assertIn("根备注补充说明不一致", stderr.getvalue())
+            self.assertIn("Excel=", stderr.getvalue())
+            self.assertIn("XMind=", stderr.getvalue())
+
+    def test_bundle_requires_design_method_when_excel_is_compared(self):
+        complete = valid_ir_two_cases()
+        incomplete = deepcopy(complete)
+        incomplete["cases"][0]["design_method"] = ""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            baseline = root / "ir.json"
+            baseline.write_text(
+                json.dumps(incomplete, ensure_ascii=False), encoding="utf-8"
+            )
+            markdown = root / "case.md"
+            markdown.write_text(
+                render_markdown(normalize_baseline(complete)), encoding="utf-8"
+            )
+            excel = root / "case.xlsx"
+            save_workbook_atomic(build_workbook_from_ir(complete), excel)
+
+            with redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()):
+                self.assertEqual(
+                    validate_bundle_main(
+                        ["--markdown", str(markdown), "--baseline", str(baseline)]
+                    ),
+                    0,
+                )
+
+            stderr = io.StringIO()
+            with redirect_stderr(stderr), redirect_stdout(io.StringIO()):
+                code = validate_bundle_main(
+                    ["--excel", str(excel), "--baseline", str(baseline)]
+                )
+            self.assertEqual(code, 1)
+            self.assertIn("design_method", stderr.getvalue())
+
     def test_export_inspect_and_sync_remaining_combinations(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -7942,17 +8355,17 @@ class XMindOrchestrationCoverageTests(unittest.TestCase):
             self.assertNotIn("跨源摘要不一致", stdout.getvalue())
 
             new_xmind = root / "synced.xmind"
-            with redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()):
-                self.assertEqual(
-                    sync_artifacts_main(
-                        [
-                            "--from-markdown", str(markdown),
-                            "--xmind", str(new_xmind),
-                        ]
-                    ),
-                    0,
+            stderr = io.StringIO()
+            with redirect_stderr(stderr), redirect_stdout(io.StringIO()):
+                code = sync_artifacts_main(
+                    [
+                        "--from-markdown", str(markdown),
+                        "--xmind", str(new_xmind),
+                    ]
                 )
-            self.assertTrue(new_xmind.is_file())
+            self.assertEqual(code, 1)
+            self.assertFalse(new_xmind.is_file())
+            self.assertIn("design_method", stderr.getvalue())
 
             synced_excel = root / "synced.xlsx"
             synced_xmind = root / "synced-three.xmind"
@@ -8047,7 +8460,7 @@ class XMindOrchestrationCoverageTests(unittest.TestCase):
                 )
             self.assertEqual(patched.call_count, 1)
 
-    def test_aud34_3_sync_new_xmind_has_no_excel_design_method_hint(self):
+    def test_aud34_3_sync_new_xmind_requires_design_method(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             markdown = root / "case.md"
@@ -8067,12 +8480,10 @@ class XMindOrchestrationCoverageTests(unittest.TestCase):
                 code = sync_artifacts_main(
                     ["--from-markdown", str(markdown), "--xmind", str(xmind)]
                 )
-            self.assertEqual(code, 0)
-            self.assertTrue(xmind.is_file())
-            self.assertNotIn(
-                "需从 Excel 合并或手工补充 design_method", stderr.getvalue()
-            )
-            self.assertNotIn("design_method", stderr.getvalue())
+            self.assertEqual(code, 1)
+            self.assertFalse(xmind.is_file())
+            self.assertIn("同步失败，未写出任何文件", stderr.getvalue())
+            self.assertIn("design_method", stderr.getvalue())
 
 
 if __name__ == "__main__":

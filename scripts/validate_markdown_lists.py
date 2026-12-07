@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from case_baseline import (
+    collect_structure_warnings,
     describe_ir_differences,
     load_baseline_raw,
     parse_markdown_text,
@@ -85,13 +86,21 @@ def _list_format_errors(lines: list[str]) -> list[str]:
     return errors
 
 
-def validate(text: str, baseline: dict[str, Any] | None = None) -> list[str]:
-    """Validate one Markdown document without any external traceability matrix."""
-    ir, parse_errors, _warnings = parse_markdown_text(text)
+def validate_with_warnings(
+    text: str, baseline: dict[str, Any] | None = None
+) -> tuple[list[str], list[str]]:
+    """Validate one Markdown document, returning ``(errors, warnings)``.
+
+    Warnings never fail the document; the CLI prints them with the ``提示：``
+    prefix and still exits 0.
+    """
+    ir, parse_errors, warnings = parse_markdown_text(text)
+    warnings = list(warnings)
     errors = list(parse_errors)
     if errors:
-        return list(dict.fromkeys(errors))
+        return list(dict.fromkeys(errors)), list(dict.fromkeys(warnings))
 
+    warnings.extend(collect_structure_warnings(ir.get("cases")))
     errors.extend(validate_baseline(ir))
     errors.extend(_list_format_errors(text.splitlines()))
     if baseline is not None:
@@ -110,7 +119,12 @@ def validate(text: str, baseline: dict[str, Any] | None = None) -> list[str]:
                     compare_case_order=False,
                 )
             )
-    return list(dict.fromkeys(errors))
+    return list(dict.fromkeys(errors)), list(dict.fromkeys(warnings))
+
+
+def validate(text: str, baseline: dict[str, Any] | None = None) -> list[str]:
+    """Validate one Markdown document without any external traceability matrix."""
+    return validate_with_warnings(text, baseline)[0]
 
 
 def fix(text: str) -> str:
@@ -158,7 +172,10 @@ def fix(text: str) -> str:
 def main(argv: list[str] | None = None) -> int:
     configure_utf8_stdio()
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("path", type=Path, help="Markdown 测试用例文件路径")
+    parser.add_argument("path", nargs="?", type=Path, help="Markdown 测试用例文件路径")
+    parser.add_argument(
+        "--path", dest="opt_path", type=Path, help="Markdown 测试用例文件路径"
+    )
     parser.add_argument(
         "--fix",
         action="store_true",
@@ -167,15 +184,21 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--baseline", type=Path, help="可选的合并 IR，用于比对差异")
     args = parser.parse_args(argv)
 
-    if not args.path.is_file():
-        print(f"文件不存在: {args.path}", file=sys.stderr)
+    if args.path is not None and args.opt_path is not None:
+        parser.error("位置参数 path 与 --path 不得同时提供，请只保留一个。")
+    target = args.opt_path or args.path
+    if target is None:
+        parser.error("必须提供 Markdown 文件路径")
+
+    if not target.is_file():
+        print(f"文件不存在: {target}", file=sys.stderr)
         return 1
 
     try:
-        with args.path.open(encoding="utf-8-sig", newline="") as handle:
+        with target.open(encoding="utf-8-sig", newline="") as handle:
             text = handle.read()
     except (OSError, UnicodeDecodeError) as exc:
-        print(f"无法读取 Markdown 文件: {args.path}（{exc}）", file=sys.stderr)
+        print(f"无法读取 Markdown 文件: {target}（{exc}）", file=sys.stderr)
         return 1
 
     baseline = None
@@ -193,13 +216,15 @@ def main(argv: list[str] | None = None) -> int:
         fixed = fix(text)
         if fixed != text:
             try:
-                write_text_atomic(args.path, fixed)
+                write_text_atomic(target, fixed)
             except (OSError, FileLockedError) as exc:
                 print(str(exc), file=sys.stderr)
                 return 1
             text = fixed
 
-    errors = validate(text, baseline)
+    errors, warnings = validate_with_warnings(text, baseline)
+    for warning in warnings:
+        print(f"提示：{warning}", file=sys.stderr)
     if errors:
         print(f"Markdown 校验失败: 发现 {len(errors)} 处错误:", file=sys.stderr)
         for index, error in enumerate(errors, start=1):
@@ -208,7 +233,7 @@ def main(argv: list[str] | None = None) -> int:
 
     ir, _, _ = parse_markdown_text(text)
     cases = len(ir.get("cases") or [])
-    print(f"Markdown 校验通过: {args.path}（{cases} 条用例）")
+    print(f"Markdown 校验通过: {target}（{cases} 条用例）")
     return 0
 
 

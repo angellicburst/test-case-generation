@@ -39,6 +39,7 @@ ALLOWED_PRIORITIES = ("P0", "P1", "P2", "P3", "P4")
 ALLOWED_POLARITIES = ("正向", "反向")
 
 LIST_ITEM_PREFIX_PATTERN = re.compile(r"^\s*(?:\d+\.|[-*+])\s+")
+EXCEL_NUMBERED_LINE_PATTERN = re.compile(r"^(\d+)\.(?=$|\s)")
 DEFAULT_COLUMN_WIDTH = 40
 MIN_ROW_HEIGHT = 24
 MAX_ROW_HEIGHT = 409
@@ -379,6 +380,55 @@ def format_excel_multiline(items: Any) -> str:
     if len(values) == 1:
         return values[0]
     return "\n".join(f"{index}. {value}" for index, value in enumerate(values, start=1))
+
+
+def validate_excel_multiline_format(value: Any) -> list[str]:
+    """Check one Excel list cell: a single plain line or numbered lines from ``1.``.
+
+    A single-item cell must not start with a numbering prefix such as ``1. ``.
+    A multi-item cell must number every line ``1.``, ``2.``… consecutively,
+    comparing the literal prefix (so ``01.`` is rejected), with a non-empty body.
+    Numbers that merely look like markers (``-1+1``, ``1.5 秒``) never place
+    ``<digits>.`` before whitespace or end-of-line and are left untouched.
+    """
+    if value is None:
+        return []
+    if isinstance(value, (list, tuple)):
+        texts = [str(item) for item in value]
+    else:
+        texts = str(value).replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    if not any(text.strip() for text in texts):
+        return []
+    if len(texts) == 1:
+        text = texts[0].strip()
+        match = EXCEL_NUMBERED_LINE_PATTERN.match(text)
+        if match:
+            return [f"仅 1 项时不得带编号前缀“{match.group(1)}. ”，实际为“{text}”。"]
+        return []
+
+    errors: list[str] = []
+    expected = 1
+    for index, raw in enumerate(texts, start=1):
+        text = raw.strip()
+        if not text:
+            errors.append(f"第 {index} 行正文不能为空。")
+            expected += 1
+            continue
+        match = EXCEL_NUMBERED_LINE_PATTERN.match(text)
+        if not match:
+            errors.append(f"第 {index} 行必须以“{expected}. ”编号开头，实际为“{text}”。")
+            expected += 1
+            continue
+        number = match.group(1)
+        body = text[match.end():].strip()
+        if number != str(expected):
+            errors.append(
+                f"第 {index} 行编号必须为“{expected}. ”，实际为“{number}. ”。"
+            )
+        if not body:
+            errors.append(f"第 {index} 行“{number}. ”后的正文不能为空。")
+        expected += 1
+    return errors
 
 
 def _display_width(text: str) -> float:
