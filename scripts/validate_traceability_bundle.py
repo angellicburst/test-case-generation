@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate Markdown and/or Excel test-case artifacts and their consistency."""
+"""Validate Markdown, Excel and/or XMind test-case artifacts and consistency."""
 
 from __future__ import annotations
 
@@ -13,11 +13,13 @@ from case_baseline import (
     load_baseline_raw,
     parse_excel_to_ir,
     parse_markdown_to_ir,
+    parse_xmind_to_ir,
     prepare_baseline_for_comparison,
     validate_baseline,
 )
 from validate_excel_cases import validate_excel_file
 from validate_markdown_lists import validate as validate_markdown
+from validate_xmind_cases import validate_xmind_file_with_ir
 from validation_utils import configure_utf8_stdio
 
 
@@ -41,10 +43,11 @@ def validate_bundle(
     baseline_path: Path | None = None,
     sheet_name: str = "测试用例",
     coverage_only: bool = False,
+    xmind_path: Path | None = None,
 ) -> list[str]:
     """Run self-contained validation and, with both files, cross-format checks."""
-    if markdown_path is None and excel_path is None:
-        return ["必须提供 Markdown 或 Excel 至少一个文件。"]
+    if markdown_path is None and excel_path is None and xmind_path is None:
+        return ["必须提供 Markdown、Excel 或 XMind 至少一个文件。"]
 
     errors: list[str] = []
     baseline: dict[str, Any] | None = None
@@ -70,6 +73,17 @@ def validate_bundle(
 
     markdown_ir: dict[str, Any] = {}
     excel_ir: dict[str, Any] = {}
+    xmind_ir: dict[str, Any] = {}
+    xmind_errors: list[str] = []
+    if xmind_path is not None:
+        if coverage_only:
+            xmind_ir, xmind_errors, _ = parse_xmind_to_ir(xmind_path, sheet_name=sheet_name)
+            errors.extend(xmind_errors)
+            if xmind_ir and not xmind_errors:
+                errors.extend(validate_baseline(xmind_ir, require_design_method=False, require_tree_fields=True))
+        else:
+            xmind_ir, xmind_errors = validate_xmind_file_with_ir(xmind_path, sheet_name=sheet_name)
+            errors.extend(xmind_errors)
     if markdown_path is not None:
         markdown_ir, markdown_errors, _ = parse_markdown_to_ir(markdown_path)
         if coverage_only:
@@ -117,6 +131,13 @@ def validate_bundle(
                     include_tree_fields=False,
                 )
             )
+        if xmind_ir and not (coverage_only and xmind_errors):
+            errors.extend(
+                describe_ir_differences(
+                    baseline, xmind_ir, "基线 IR", "XMind",
+                    include_tree_fields=True, include_design_method=True,
+                )
+            )
 
     if (
         markdown_ir
@@ -134,6 +155,17 @@ def validate_bundle(
             )
         )
 
+    if markdown_ir and xmind_ir and not (coverage_only and xmind_errors):
+        errors.extend(describe_ir_differences(
+            markdown_ir, xmind_ir, "Markdown", "XMind",
+            include_tree_fields=True, include_design_method=False,
+        ))
+    if excel_ir and xmind_ir and not (coverage_only and (excel_errors or xmind_errors)):
+        errors.extend(describe_ir_differences(
+            excel_ir, xmind_ir, "Excel", "XMind",
+            include_tree_fields=False, include_design_method=True,
+        ))
+
     return list(dict.fromkeys(errors))
 
 
@@ -142,19 +174,21 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--markdown", type=Path, help="Markdown 测试用例文件")
     parser.add_argument("--excel", type=Path, help="Excel 测试用例文件")
+    parser.add_argument("--xmind", type=Path, help="XMind 测试用例文件")
     parser.add_argument("--baseline", type=Path, help="可选的合并 IR，用于额外自校验")
-    parser.add_argument("--sheet-name", default="测试用例", help="Excel 主工作表名")
+    parser.add_argument("--sheet-name", default="测试用例", help="主工作表/主画布名")
     parser.add_argument(
         "--coverage-only",
         action="store_true",
-        help="跳过格式细节，仅核对两种格式的用例与追溯是否一致",
+        help="跳过格式细节，仅核对多种格式的用例与追溯是否一致",
     )
     args = parser.parse_args(argv)
 
-    if args.markdown is None and args.excel is None:
-        parser.error("至少提供 --markdown 或 --excel 之一。")
-    if args.coverage_only and (args.markdown is None or args.excel is None):
-        parser.error("--coverage-only 必须同时提供 --markdown 和 --excel。")
+    provided = sum(path is not None for path in (args.markdown, args.excel, args.xmind))
+    if provided == 0:
+        parser.error("至少提供 --markdown、--excel 或 --xmind 之一。")
+    if args.coverage_only and provided < 2:
+        parser.error("--coverage-only 至少需要同传两种格式。")
 
     errors = validate_bundle(
         markdown_path=args.markdown,
@@ -162,6 +196,7 @@ def main(argv: list[str] | None = None) -> int:
         baseline_path=args.baseline,
         sheet_name=args.sheet_name,
         coverage_only=args.coverage_only,
+        xmind_path=args.xmind,
     )
     if errors:
         print(f"追溯总校验失败: 发现 {len(errors)} 处错误:", file=sys.stderr)
@@ -174,6 +209,8 @@ def main(argv: list[str] | None = None) -> int:
         ir, _, _ = parse_markdown_to_ir(args.markdown)
     elif args.excel is not None:
         ir, _, _ = parse_excel_to_ir(args.excel, sheet_name=args.sheet_name)
+    elif args.xmind is not None:
+        ir, _, _ = parse_xmind_to_ir(args.xmind, sheet_name=args.sheet_name)
     cases, covered, pending = summarize(ir)
     print(f"校验通过：共 {cases} 条用例，已覆盖追溯 {covered} 条，待确认 {pending} 条。")
     return 0

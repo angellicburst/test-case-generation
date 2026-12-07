@@ -6,10 +6,18 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import stat
 import sys
+import zipfile
+import zlib
 from collections import Counter
 from pathlib import Path
 from typing import Any
+
+try:  # ``lzma`` is standard but may be unavailable on stripped builds.
+    import lzma as _lzma
+except ImportError:  # pragma: no cover - platform dependent
+    _lzma = None
 
 from traceability_matrix import (
     describe_traceability_mismatch,
@@ -78,6 +86,34 @@ COVERED_HEADERS = ("追溯 ID", "来源", "定位", "规则", "关联用例")
 COVERED_HEADERS_ID = ("追溯 ID", "来源", "定位", "规则", "关联用例 ID")
 PENDING_HEADERS = ("追溯 ID", "来源", "定位", "未明确项", "当前测试假设", "确认问题")
 INFO_LABELS = ("需求名称", "上线日期", "用例数量", "覆盖范围", "补充说明")
+
+XMIND_CASE_TITLE_PATTERN = re.compile(r"^\[([^\]\r\n]+)\]\s+(正向|反向)-(.+)$")
+XMIND_COUNT_LABEL_PATTERN = re.compile(r"^用例数量[:：]\s*(\d+)\s*条$")
+XMIND_TRACE_LABEL_PATTERN = re.compile(r"^追溯[:：]\s*(.+?)\s*$")
+XMIND_COVERED_COUNT_PATTERN = re.compile(r"^已覆盖[:：]\s*(\d+)\s*条$")
+XMIND_PENDING_COUNT_PATTERN = re.compile(r"^待确认[:：]\s*(\d+)\s*条$")
+XMIND_COVERED_FIELD_PREFIXES = ("来源: ", "定位: ", "规则: ", "关联用例: ")
+XMIND_PENDING_FIELD_PREFIXES = ("来源: ", "定位: ", "未明确项: ", "当前测试假设: ", "确认问题: ")
+XMIND_ALLOWED_ENTRIES = frozenset({"content.json", "metadata.json", "manifest.json"})
+XMIND_MAX_ENTRIES = 64
+XMIND_MAX_ENTRY_BYTES = 16 * 1024 * 1024
+XMIND_MAX_TOTAL_BYTES = 32 * 1024 * 1024
+XMIND_RATIO_MIN_UNCOMPRESSED = 2 * 1024 * 1024
+XMIND_MAX_COMPRESSION_RATIO = 200
+XMIND_MAX_TOPIC_DEPTH = 6
+XMIND_STRUCTURE_RIGHT = "org.xmind.ui.logic.right"
+# Corrupt or unsupported compressed streams must become Chinese errors, not
+# Python tracebacks (A2 / section 4 CLI contract).
+XMIND_DECOMPRESS_ERRORS: tuple[type[BaseException], ...] = (
+    zipfile.BadZipFile,
+    RuntimeError,
+    OSError,
+    EOFError,
+    NotImplementedError,
+    zlib.error,
+)
+if _lzma is not None:
+    XMIND_DECOMPRESS_ERRORS += (_lzma.LZMAError,)
 
 
 def _text(value: Any) -> str:
@@ -634,13 +670,21 @@ def describe_ir_differences(
             ]
             errors.append(f"追溯条目 {trace_id} 不一致：{'；'.join(differences)}。")
 
+    def _split_order(order: list[str], entries: dict[str, dict[str, Any]]) -> tuple[list[str], list[str]]:
+        covered = [trace_id for trace_id in order if _text(entries[trace_id].get("status")) != "待确认"]
+        pending = [trace_id for trace_id in order if _text(entries[trace_id].get("status")) == "待确认"]
+        return covered, pending
+
     base_order = [entry for entry in base_entries]
     other_order = [entry for entry in other_entries]
     if set(base_order) == set(other_order) and base_order != other_order:
-        errors.append(
-            f"追溯条目顺序不一致：{base_label}=[{', '.join(base_order)}]，"
-            f"{other_label}=[{', '.join(other_order)}]。"
-        )
+        base_covered, base_pending = _split_order(base_order, base_entries)
+        other_covered, other_pending = _split_order(other_order, other_entries)
+        if base_covered != other_covered or base_pending != other_pending:
+            errors.append(
+                f"追溯条目顺序不一致：{base_label}=[{', '.join(base_order)}]，"
+                f"{other_label}=[{', '.join(other_order)}]。"
+            )
     return errors
 
 
@@ -711,6 +755,15 @@ def canonical_tree_order(cases: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return ordered
 
 
+def canonical_traceability_order(
+    entries: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Put non-pending entries first, then pending ones, preserving group order."""
+    covered = [entry for entry in entries if _text(entry.get("status")) != "待确认"]
+    pending = [entry for entry in entries if _text(entry.get("status")) == "待确认"]
+    return covered + pending
+
+
 PLACEHOLDER_ITEM_WORDS = {"无", "无。", "暂无", "n/a", "none"}
 
 
@@ -779,7 +832,7 @@ def prepare_render_ir(
     warnings = structure_warnings + warnings
     if sync_errors:
         return {}, sync_errors, warnings
-    ir["traceability"] = list(entries.values())
+    ir["traceability"] = canonical_traceability_order(list(entries.values()))
 
     errors = validate_baseline(ir, require_design_method=require_design_method)
     if errors:
@@ -820,6 +873,7 @@ def prepare_baseline_for_comparison(
             return {}, errors
         ir = normalize_baseline(raw)
         ir["cases"] = canonical_tree_order(ir["cases"])
+        ir["traceability"] = canonical_traceability_order(ir["traceability"])
         return ir, []
 
     ir, errors, _warnings = prepare_render_ir(
@@ -1812,6 +1866,728 @@ def _parse_excel_with_sheets(
 
 
 # ---------------------------------------------------------------------------
+# XMind parsing
+# ---------------------------------------------------------------------------
+
+
+def _bad_xmind_entry_path(name: str) -> bool:
+    if not name or "\x00" in name:
+        return True
+    if name.startswith(("/", "\\")):
+        return True
+    normalized = name.replace("\\", "/")
+    if ":" in normalized:
+        return True
+    return ".." in normalized.split("/")
+
+
+def read_xmind_archive_safe(path: str | Path) -> tuple[dict[str, bytes], list[str]]:
+    """Read a ``.xmind`` archive under security limits.
+
+    This only enforces ZIP safety limits and malicious-path/encryption/duplicate
+    rejection. It deliberately does *not* enforce the 3-file whitelist: files
+    re-saved by a real XMind client may carry thumbnails or resource entries and
+    must still be readable by ``export`` / ``inspect`` (REV-01). The strict
+    whitelist lives in ``validate_xmind_cases``.
+    """
+    source = Path(path)
+    errors: list[str] = []
+    if not source.is_file():
+        return {}, [f"文件不存在: {source}"]
+    entries: dict[str, bytes] = {}
+    try:
+        archive = zipfile.ZipFile(source)
+    except (ValueError, *XMIND_DECOMPRESS_ERRORS) as exc:
+        return {}, [f"无法读取 XMind 文件: {source}（{exc}）"]
+    with archive:
+        infos = archive.infolist()
+        if len(infos) > XMIND_MAX_ENTRIES:
+            return {}, [
+                f"超出安全大小或压缩比限制：条目数 {len(infos)} 超过 {XMIND_MAX_ENTRIES}。"
+            ]
+        names = [info.filename for info in infos]
+        if len(names) != len(set(names)):
+            return {}, ["归档中存在重复条目，拒绝解析。"]
+        for info in infos:
+            if info.flag_bits & 0x1:
+                return {}, ["归档包含加密条目，拒绝解析。"]
+            if _bad_xmind_entry_path(info.filename):
+                return {}, [f"归档包含非法归档路径: {info.filename}"]
+            if stat.S_ISLNK(info.external_attr >> 16):
+                return {}, [f"归档包含非法归档路径: {info.filename}"]
+
+        total = 0
+        for info in infos:
+            if info.is_dir():
+                continue
+            size = 0
+            chunks: list[bytes] = []
+            try:
+                with archive.open(info) as handle:
+                    while True:
+                        chunk = handle.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        size += len(chunk)
+                        total += len(chunk)
+                        if size > XMIND_MAX_ENTRY_BYTES:
+                            return {}, [
+                                "超出安全大小或压缩比限制："
+                                f"{info.filename} 解压后超过单条上限。"
+                            ]
+                        if total > XMIND_MAX_TOTAL_BYTES:
+                            return {}, [
+                                "超出安全大小或压缩比限制：归档解压总量超过上限。"
+                            ]
+                        chunks.append(chunk)
+            except XMIND_DECOMPRESS_ERRORS as exc:
+                return {}, [f"无法读取 XMind 文件: {source}（{exc}）"]
+            if (
+                info.compress_type != zipfile.ZIP_STORED
+                and size > XMIND_RATIO_MIN_UNCOMPRESSED
+                and info.compress_size > 0
+                and size / info.compress_size > XMIND_MAX_COMPRESSION_RATIO
+            ):
+                return {}, [
+                    "超出安全大小或压缩比限制："
+                    f"{info.filename} 压缩比 {size / info.compress_size:.1f} 超过 "
+                    f"{XMIND_MAX_COMPRESSION_RATIO}。"
+                ]
+            entries[info.filename] = b"".join(chunks)
+    return entries, errors
+
+
+def _expect_dict(value: Any, context: str, errors: list[str]) -> dict[str, Any] | None:
+    if isinstance(value, dict):
+        return value
+    errors.append(f"{context}必须为对象。")
+    return None
+
+
+def _expect_list(value: Any, context: str, errors: list[str]) -> list[Any] | None:
+    if isinstance(value, list):
+        return value
+    errors.append(f"{context}必须为数组。")
+    return None
+
+
+def _expect_str(value: Any, context: str, errors: list[str]) -> str | None:
+    if isinstance(value, str):
+        return value
+    errors.append(f"{context}必须为字符串。")
+    return None
+
+
+def _topic_attached_children(
+    topic: dict[str, Any], context: str, errors: list[str]
+) -> list[dict[str, Any]]:
+    children = topic.get("children")
+    if children is None:
+        return []
+    children_dict = _expect_dict(children, f"{context}的 children ", errors)
+    if children_dict is None:
+        return []
+    attached = children_dict.get("attached")
+    if attached is None:
+        return []
+    attached_list = _expect_list(attached, f"{context}的 children.attached ", errors)
+    if attached_list is None:
+        return []
+    valid: list[dict[str, Any]] = []
+    for index, item in enumerate(attached_list, start=1):
+        if isinstance(item, dict):
+            valid.append(item)
+        else:
+            errors.append(f"{context}的 children.attached 第 {index} 项必须为对象。")
+    return valid
+
+
+def _trim_note_lines(lines: list[str]) -> str:
+    start = 0
+    end = len(lines)
+    while start < end and not lines[start].strip():
+        start += 1
+    while end > start and not lines[end - 1].strip():
+        end -= 1
+    return "\n".join(lines[start:end])
+
+
+def _split_xmind_notes_content(content: str) -> tuple[str, str, list[str]]:
+    """Split root notes by section header; headers must occupy a whole line.
+
+    Returns ``(coverage, notes, errors)``. A line such as ``【覆盖范围】正文``
+    is rejected instead of being silently misread: the renderer always emits
+    the header on its own line, so keeping content on the header line is
+    ambiguous and would otherwise drop the payload.
+    """
+    coverage_lines: list[str] = []
+    notes_lines: list[str] = []
+    errors: list[str] = []
+    current: list[str] | None = None
+    normalized = content.replace("\r\n", "\n").replace("\r", "\n")
+    for line in normalized.split("\n"):
+        header = line.strip()
+        if header == "【覆盖范围】":
+            current = coverage_lines
+            continue
+        if header == "【补充说明】":
+            current = notes_lines
+            continue
+        for section in ("【覆盖范围】", "【补充说明】"):
+            if header.startswith(section):
+                errors.append(
+                    f"根主题 notes 的节头“{section}”必须独占一行，其后不得紧跟正文。"
+                )
+                break
+        else:
+            if current is not None:
+                current.append(line)
+    return _trim_note_lines(coverage_lines), _trim_note_lines(notes_lines), errors
+
+
+def _parse_xmind_root_notes(
+    root_topic: dict[str, Any], errors: list[str]
+) -> tuple[str, str]:
+    notes = root_topic.get("notes")
+    if notes is None:
+        return "", ""
+    notes_dict = _expect_dict(notes, "根主题的 notes ", errors)
+    if notes_dict is None:
+        return "", ""
+    plain = notes_dict.get("plain")
+    if plain is None:
+        return "", ""
+    plain_dict = _expect_dict(plain, "根主题的 notes.plain ", errors)
+    if plain_dict is None:
+        return "", ""
+    content = plain_dict.get("content")
+    if content is None:
+        return "", ""
+    if not isinstance(content, str):
+        errors.append("根主题的 notes.plain.content 必须为字符串。")
+        return "", ""
+    coverage, notes, note_errors = _split_xmind_notes_content(content)
+    errors.extend(note_errors)
+    return coverage, notes
+
+
+def _parse_xmind_case_labels(
+    labels: Any, context: str, errors: list[str]
+) -> tuple[str, str, str, list[str]]:
+    empty = ("", "", "", [])
+    label_list = _expect_list(labels, f"{context}的 labels ", errors)
+    if label_list is None:
+        return empty
+    if len(label_list) not in (3, 4):
+        errors.append(
+            f"{context}的 labels 长度必须为 3 或 4，实际为 {len(label_list)}。"
+        )
+        return empty
+    if any(not isinstance(item, str) for item in label_list):
+        errors.append(f"{context}的 labels 必须全部为字符串。")
+        return empty
+
+    case_type, priority = label_list[0], label_list[1]
+    design_method = label_list[2] if len(label_list) == 4 else ""
+    trace_label = label_list[-1]
+    if case_type not in ALLOWED_CASE_TYPES:
+        errors.append(
+            f"{context}的 labels 第 1 项必须为 {'、'.join(ALLOWED_CASE_TYPES)} 之一。"
+        )
+    if priority not in ALLOWED_PRIORITIES:
+        errors.append(
+            f"{context}的 labels 第 2 项必须为 {'、'.join(ALLOWED_PRIORITIES)} 之一。"
+        )
+    if design_method and design_method not in ALLOWED_DESIGN_METHODS:
+        errors.append(
+            f"{context}的 labels 第 3 项必须为 {'、'.join(ALLOWED_DESIGN_METHODS)} 之一。"
+        )
+    match = XMIND_TRACE_LABEL_PATTERN.match(trace_label)
+    if not match:
+        errors.append(f"{context}的 labels 末项必须为“追溯: ...”。")
+        return case_type, priority, design_method, []
+    refs, ref_errors = parse_trace_id_list(match.group(1))
+    errors.extend(f"{context}：{error}" for error in ref_errors)
+    return case_type, priority, design_method, refs
+
+
+def _parse_xmind_case_fields(
+    children: list[dict[str, Any]], context: str, errors: list[str]
+) -> dict[str, list[str]]:
+    fields: dict[str, list[str]] = {}
+    order: list[str] = []
+    for child in children:
+        title = child.get("title")
+        if not isinstance(title, str) or not title.strip():
+            errors.append(f"{context}的字段节点标题必须为非空字符串。")
+            continue
+        label = title.strip()
+        if label in UNSUPPORTED_FIELDS:
+            errors.append(f"{context}包含不支持字段“{label}”。")
+            continue
+        if label not in FIELD_ORDER:
+            errors.append(f"{context}包含未知字段“{label}”。")
+            continue
+        if label in fields:
+            errors.append(f"{context}的字段“{label}”重复出现。")
+            continue
+        order.append(label)
+
+        items: list[str] = []
+        field_context = f"{context}的字段“{label}”"
+        for index, item_topic in enumerate(
+            _topic_attached_children(child, field_context, errors), start=1
+        ):
+            item_title = item_topic.get("title")
+            if not isinstance(item_title, str) or not item_title.strip():
+                errors.append(f"{field_context}第 {index} 项标题必须为非空字符串。")
+                continue
+            if _topic_attached_children(
+                item_topic, f"{field_context}第 {index} 项", errors
+            ):
+                errors.append(f"{field_context}的列表项不得包含子节点。")
+            items.append(item_title.strip())
+
+        if not items:
+            errors.append(f"{field_context}至少需要 1 条内容。")
+            fields[label] = []
+            continue
+        if len(items) == 1:
+            if re.match(r"^\d+\.\s", items[0]) or items[0].startswith("- "):
+                errors.append(f"{field_context}仅 1 项时不得带编号前缀。")
+        else:
+            for index, raw in enumerate(items, start=1):
+                prefix = f"{index}. "
+                if not raw.startswith(prefix):
+                    errors.append(
+                        f"{field_context}第 {index} 项必须以“{prefix}”编号开头。"
+                    )
+                    continue
+                body = raw[len(prefix):]
+                if not body.strip():
+                    errors.append(f"{field_context}第 {index} 项正文不能为空。")
+                    continue
+                items[index - 1] = body
+        fields[label] = items
+
+    expected_order = [name for name in FIELD_ORDER if name in fields]
+    if order != expected_order:
+        errors.append(
+            f"{context}的字段顺序必须为 {' → '.join(FIELD_ORDER)}。"
+        )
+    for name in REQUIRED_FIELDS:
+        if name not in fields:
+            errors.append(f"{context}缺少必填字段“{name}”。")
+    return fields
+
+
+def _parse_xmind_case_topic(
+    topic: dict[str, Any], context: str, errors: list[str]
+) -> dict[str, Any] | None:
+    title = topic.get("title")
+    if not isinstance(title, str) or not title.strip():
+        errors.append(f"{context}的用例标题必须为非空字符串。")
+        return None
+    match = XMIND_CASE_TITLE_PATTERN.match(title.strip())
+    if not match:
+        errors.append(
+            f"{context}的用例标题必须为“[用例ID] 正向/反向-标题”格式，"
+            f"实际为“{title.strip()}”。"
+        )
+        return None
+    case_id, polarity, case_title = match.group(1).strip(), match.group(2), match.group(3)
+    case_type, priority, design_method, refs = _parse_xmind_case_labels(
+        topic.get("labels"), context, errors
+    )
+    fields = _parse_xmind_case_fields(
+        _topic_attached_children(topic, context, errors), context, errors
+    )
+    return {
+        "id": case_id,
+        "type": case_type,
+        "polarity": polarity,
+        "title": case_title.strip(),
+        "design_method": design_method,
+        "priority": priority,
+        "pre_operations": fields.get("前置操作", []),
+        "test_data": fields.get("测试数据", []),
+        "steps": fields.get("测试步骤", []),
+        "expected_results": fields.get("预期结果", []),
+        "post_operations": fields.get("后置操作", []),
+        "traceability_refs": refs,
+    }
+
+
+def _topic_child_titles(topic: dict[str, Any]) -> list[str]:
+    children = topic.get("children")
+    if not isinstance(children, dict):
+        return []
+    attached = children.get("attached")
+    if not isinstance(attached, list):
+        return []
+    return [
+        item["title"].strip()
+        for item in attached
+        if isinstance(item, dict) and isinstance(item.get("title"), str)
+    ]
+
+
+def _looks_like_case_node(topic: dict[str, Any]) -> bool:
+    return any(
+        title in FIELD_ORDER or title in UNSUPPORTED_FIELDS
+        for title in _topic_child_titles(topic)
+    )
+
+
+def _parse_count_label(
+    labels: Any,
+    pattern: re.Pattern[str],
+    context: str,
+    errors: list[str],
+) -> int | None:
+    label_list = _expect_list(labels, f"{context}的 labels ", errors)
+    if label_list is None:
+        return None
+    matches = [
+        match.group(1)
+        for item in label_list
+        if isinstance(item, str)
+        for match in (pattern.match(item.strip()),)
+        if match
+    ]
+    if len(matches) != 1:
+        errors.append(f"{context}的 labels 必须恰好包含 1 条数量标签。")
+        return None
+    return int(matches[0])
+
+
+def _parse_xmind_cases_sheet(
+    sheet: dict[str, Any],
+    errors: list[str],
+    strict_count: bool = True,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    sheet_title = str(sheet.get("title") or "").strip()
+    root_topic = _expect_dict(sheet.get("rootTopic"), "主画布的 rootTopic ", errors)
+    if root_topic is None:
+        return normalize_meta({}), []
+
+    if root_topic.get("structureClass") != XMIND_STRUCTURE_RIGHT:
+        errors.append(
+            f"主画布根主题的 structureClass 必须为 {XMIND_STRUCTURE_RIGHT}。"
+        )
+
+    root_title = root_topic.get("title")
+    if not isinstance(root_title, str) or not root_title.strip():
+        errors.append("主画布根主题的 title 不能为空。")
+        root_title = ""
+    else:
+        root_title = root_title.strip()
+    release_date = ""
+    requirement_name = ""
+    title_match = TITLE_PATTERN.match(root_title)
+    if title_match:
+        release_date = title_match.group(1).strip()
+        requirement_name = title_match.group(2).strip()
+    else:
+        errors.append("主画布根主题标题必须为“测试用例 - {日期} - [{需求名称}]”格式。")
+
+    coverage, notes = _parse_xmind_root_notes(root_topic, errors)
+    meta = normalize_meta(
+        {
+            "title": root_title,
+            "requirement_name": requirement_name,
+            "release_date": release_date,
+            "coverage": coverage,
+            "notes": notes,
+            "sheet_name": sheet_title,
+        }
+    )
+
+    declared_count = _parse_count_label(
+        root_topic.get("labels"), XMIND_COUNT_LABEL_PATTERN, "主画布根主题", errors
+    )
+
+    cases: list[dict[str, Any]] = []
+    modules = _topic_attached_children(root_topic, "主画布根主题", errors)
+    if not modules:
+        errors.append("主画布至少需要 1 个模块节点。")
+    for module_topic in modules:
+        module_title = module_topic.get("title")
+        if not isinstance(module_title, str) or not module_title.strip():
+            errors.append("模块节点的 title 必须为非空字符串。")
+            continue
+        module = module_title.strip()
+        if module_topic.get("labels"):
+            errors.append(f"模块“{module}”不得携带 labels。")
+        level2 = _topic_attached_children(module_topic, f"模块“{module}”", errors)
+        if not level2:
+            errors.append(f"模块“{module}”下至少需要 1 个用例或子模块。")
+            continue
+
+        kinds: list[str] = []
+        for node in level2:
+            labels = node.get("labels")
+            if isinstance(labels, list) and labels:
+                kinds.append("case")
+            elif _looks_like_case_node(node):
+                kinds.append("malformed")
+            else:
+                kinds.append("group")
+        if "case" in kinds and "group" in kinds:
+            last_group = max(index for index, kind in enumerate(kinds) if kind == "group")
+            first_case = min(index for index, kind in enumerate(kinds) if kind == "case")
+            if first_case < last_group:
+                errors.append(
+                    f"模块“{module}”下的无分组用例必须排在具名子模块之后。"
+                )
+
+        for node, kind in zip(level2, kinds):
+            if kind == "case":
+                case = _parse_xmind_case_topic(
+                    node, f"模块“{module}”下的用例", errors
+                )
+                if case is not None:
+                    case["module"] = module
+                    case["group"] = ""
+                    cases.append(case)
+            elif kind == "malformed":
+                errors.append(
+                    f"模块“{module}”下的节点缺少 labels，"
+                    "无法区分无分组用例与子模块。"
+                )
+            else:
+                group_title = node.get("title")
+                group = group_title.strip() if isinstance(group_title, str) else ""
+                if not group:
+                    errors.append(f"模块“{module}”下存在标题为空的子模块节点。")
+                    continue
+                labels = node.get("labels")
+                if labels is not None:
+                    errors.append(f"子模块“{group}”不得携带 labels。")
+                group_children = _topic_attached_children(
+                    node, f"子模块“{group}”", errors
+                )
+                if not group_children:
+                    errors.append(f"子模块“{group}”下至少需要 1 个用例。")
+                    continue
+                for case_topic in group_children:
+                    case_labels = case_topic.get("labels")
+                    if not (isinstance(case_labels, list) and case_labels):
+                        errors.append(
+                            f"子模块“{group}”下只能包含用例节点，禁止嵌套分组。"
+                        )
+                        continue
+                    case = _parse_xmind_case_topic(
+                        case_topic, f"子模块“{group}”下的用例", errors
+                    )
+                    if case is not None:
+                        case["module"] = module
+                        case["group"] = group
+                        cases.append(case)
+
+    if strict_count and declared_count is not None and declared_count != len(cases):
+        errors.append(
+            f"主画布根主题的用例数量标签为 {declared_count}，"
+            f"与实际用例条数 {len(cases)} 不一致。"
+        )
+    return meta, cases
+
+
+def _parse_xmind_traceability_sheet(
+    sheet: dict[str, Any], status: str, errors: list[str]
+) -> list[dict[str, Any]]:
+    entries: list[dict[str, Any]] = []
+    expected_title = "需求追溯表" if status == "已覆盖" else "待确认项清单"
+    count_pattern = (
+        XMIND_COVERED_COUNT_PATTERN
+        if status == "已覆盖"
+        else XMIND_PENDING_COUNT_PATTERN
+    )
+    prefixes = (
+        XMIND_COVERED_FIELD_PREFIXES
+        if status == "已覆盖"
+        else XMIND_PENDING_FIELD_PREFIXES
+    )
+    keys = (
+        ("source", "location", "rule", "case_ids")
+        if status == "已覆盖"
+        else ("source", "location", "issue", "assumption", "question")
+    )
+    sheet_title = str(sheet.get("title") or "").strip()
+    root_topic = _expect_dict(
+        sheet.get("rootTopic"), f"“{sheet_title}”画布的 rootTopic ", errors
+    )
+    if root_topic is None:
+        return entries
+
+    if root_topic.get("structureClass") != XMIND_STRUCTURE_RIGHT:
+        errors.append(
+            f"“{sheet_title}”画布根主题的 structureClass 必须为 {XMIND_STRUCTURE_RIGHT}。"
+        )
+    root_title = root_topic.get("title")
+    if not isinstance(root_title, str) or root_title.strip() != expected_title:
+        errors.append(f"“{sheet_title}”画布根主题标题必须为“{expected_title}”。")
+
+    declared_count = _parse_count_label(
+        root_topic.get("labels"), count_pattern, f"“{sheet_title}”画布根主题", errors
+    )
+
+    entry_topics = _topic_attached_children(
+        root_topic, f"“{sheet_title}”画布根主题", errors
+    )
+    if not entry_topics:
+        errors.append(f"“{sheet_title}”画布至少需要 1 条记录。")
+    for entry_topic in entry_topics:
+        trace_id = entry_topic.get("title")
+        if not isinstance(trace_id, str) or not trace_id.strip():
+            errors.append(f"“{sheet_title}”画布中的追溯条目 ID 必须为非空字符串。")
+            continue
+        trace_id = trace_id.strip()
+        labels = entry_topic.get("labels")
+        if not (isinstance(labels, list) and labels == [status]):
+            errors.append(f"追溯条目“{trace_id}”的 labels 必须为 [\"{status}\"]。")
+
+        children = _topic_attached_children(
+            entry_topic, f"追溯条目“{trace_id}”", errors
+        )
+        if len(children) != len(prefixes):
+            errors.append(
+                f"追溯条目“{trace_id}”必须恰好包含 {len(prefixes)} 个子节点，"
+                f"实际为 {len(children)} 个。"
+            )
+        entry: dict[str, Any] = {"id": trace_id}
+        for index, (prefix, key) in enumerate(zip(prefixes, keys)):
+            if index >= len(children):
+                entry[key] = [] if key == "case_ids" else ""
+                continue
+            child = children[index]
+            child_title = child.get("title")
+            text = child_title.strip() if isinstance(child_title, str) else ""
+            if not text.startswith(prefix):
+                errors.append(f"追溯条目“{trace_id}”的第 {index + 1} 个子节点必须以“{prefix}”开头。")
+                entry[key] = [] if key == "case_ids" else ""
+                continue
+            value = text[len(prefix):].strip()
+            if not value:
+                errors.append(f"追溯条目“{trace_id}”的“{prefix.strip()}”不能为空。")
+            if key == "case_ids":
+                entry[key] = [
+                    item.strip()
+                    for item in re.split(r"[,，]", value)
+                    if item.strip()
+                ]
+            else:
+                entry[key] = value
+        entry["status"] = status
+        entries.append(entry)
+
+    if declared_count is not None and declared_count != len(entry_topics):
+        errors.append(
+            f"“{sheet_title}”画布根主题的数量标签为 {declared_count}，"
+            f"与实际记录条数 {len(entry_topics)} 不一致。"
+        )
+    return entries
+
+
+def _parse_xmind_from_content(
+    content_sheets: list[Any],
+    sheet_name: str = "测试用例",
+    strict_count: bool = True,
+) -> tuple[dict[str, Any], list[str], list[str], list[str]]:
+    """Parse decoded ``content.json`` sheets into IR without re-reading the ZIP."""
+    errors: list[str] = []
+    warnings: list[str] = []
+    sheet_titles: list[str] = []
+    if not isinstance(content_sheets, list):
+        return {}, ["content.json 根节点必须为数组。"], [], []
+
+    sheets: list[dict[str, Any]] = []
+    for index, sheet in enumerate(content_sheets, start=1):
+        if not isinstance(sheet, dict):
+            errors.append(f"content.json 第 {index} 个画布必须为对象。")
+            continue
+        sheets.append(sheet)
+        title = sheet.get("title")
+        if isinstance(title, str) and title.strip():
+            sheet_titles.append(title.strip())
+
+    main_sheet = next(
+        (sheet for sheet in sheets if _text(sheet.get("title")) == sheet_name), None
+    )
+    if main_sheet is None:
+        errors.append(f"缺少名为“{sheet_name}”的主画布。")
+        meta = normalize_meta({})
+        cases: list[dict[str, Any]] = []
+    else:
+        meta, cases = _parse_xmind_cases_sheet(
+            main_sheet, errors, strict_count=strict_count
+        )
+
+    traceability: list[dict[str, Any]] = []
+    covered_sheet = next(
+        (sheet for sheet in sheets if _text(sheet.get("title")) == "需求追溯"), None
+    )
+    if covered_sheet is None:
+        errors.append("缺少“需求追溯”画布。")
+    else:
+        traceability.extend(
+            _parse_xmind_traceability_sheet(covered_sheet, "已覆盖", errors)
+        )
+    pending_sheet = next(
+        (sheet for sheet in sheets if _text(sheet.get("title")) == "待确认项"), None
+    )
+    if pending_sheet is not None:
+        traceability.extend(
+            _parse_xmind_traceability_sheet(pending_sheet, "待确认", errors)
+        )
+
+    warnings.extend(collect_structure_warnings(cases))
+    ir = {
+        "schema_version": SCHEMA_VERSION,
+        "meta": meta,
+        "traceability": traceability,
+        "cases": cases,
+    }
+    if main_sheet is None:
+        return {}, errors, warnings, sheet_titles
+    return ir, errors, warnings, sheet_titles
+
+
+def _parse_xmind_with_sheets(
+    xmind_path: str | Path,
+    sheet_name: str = "测试用例",
+    strict_count: bool = True,
+) -> tuple[dict[str, Any], list[str], list[str], list[str]]:
+    entries, errors = read_xmind_archive_safe(xmind_path)
+    if errors:
+        return {}, errors, [], []
+    raw = entries.get("content.json")
+    if raw is None:
+        return {}, ["归档缺少 content.json。"], [], []
+    try:
+        content_sheets = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return {}, [f"content.json 无法解析（{exc}）。"], [], []
+    except RecursionError:
+        return {}, ["content.json 嵌套层级过深，无法解析。"], [], []
+    return _parse_xmind_from_content(
+        content_sheets, sheet_name=sheet_name, strict_count=strict_count
+    )
+
+
+def parse_xmind_to_ir(
+    xmind_path: str | Path,
+    sheet_name: str = "测试用例",
+    strict_count: bool = True,
+) -> tuple[dict[str, Any], list[str], list[str]]:
+    """Parse one ``.xmind`` archive back into the merged IR."""
+    ir, errors, warnings, _sheet_titles = _parse_xmind_with_sheets(
+        xmind_path, sheet_name=sheet_name, strict_count=strict_count
+    )
+    return ir, errors, warnings
+
+
+# ---------------------------------------------------------------------------
 # Merging artifacts
 # ---------------------------------------------------------------------------
 
@@ -1830,17 +2606,19 @@ def merge_artifacts_to_ir(
     allow_unassigned_ids: bool = False,
     strict_count: bool = True,
     require_consistency: bool = False,
+    xmind_path: str | Path | None = None,
 ) -> tuple[dict[str, Any], list[str], list[str]]:
     errors: list[str] = []
     warnings: list[str] = []
 
-    if not md_path and not excel_path:
-        return {}, ["必须提供 Markdown 或 Excel 至少一个输入文件。"], []
-    if primary not in ("markdown", "excel"):
-        return {}, ["primary 只能为 markdown 或 excel。"], []
+    if not md_path and not excel_path and not xmind_path:
+        return {}, ["必须提供 Markdown、Excel 或 XMind 至少一个输入文件。"], []
+    if primary not in ("markdown", "excel", "xmind"):
+        return {}, ["primary 只能为 markdown、excel 或 xmind。"], []
 
     md_ir: dict[str, Any] | None = None
     excel_ir: dict[str, Any] | None = None
+    xmind_ir: dict[str, Any] | None = None
     if md_path:
         md_ir, md_errors, md_warnings = parse_markdown_to_ir(
             md_path,
@@ -1857,11 +2635,19 @@ def merge_artifacts_to_ir(
         )
         errors.extend(excel_errors)
         warnings.extend(excel_warnings)
+    if xmind_path:
+        xmind_ir, xmind_errors, xmind_warnings, _ = _parse_xmind_with_sheets(
+            xmind_path, sheet_name=sheet_name, strict_count=strict_count
+        )
+        errors.extend(xmind_errors)
+        warnings.extend(xmind_warnings)
 
     if not errors and md_ir is not None and not md_ir:
         errors.append(f"Markdown 解析失败: {md_path}")
     if not errors and excel_ir is not None and not excel_ir:
         errors.append(f"Excel 解析失败: {excel_path}")
+    if not errors and xmind_ir is not None and not xmind_ir:
+        errors.append(f"XMind 解析失败: {xmind_path}")
     if errors:
         return {}, errors, warnings
 
@@ -1869,6 +2655,26 @@ def merge_artifacts_to_ir(
         errors.extend(_conflicting_trace_id_errors(md_ir["traceability"], "Markdown"))
     if excel_ir is not None:
         errors.extend(_conflicting_trace_id_errors(excel_ir["traceability"], "Excel"))
+    if xmind_ir is not None:
+        errors.extend(_conflicting_trace_id_errors(xmind_ir["traceability"], "XMind"))
+    if errors:
+        return {}, errors, warnings
+
+    sources = [("Markdown", md_ir), ("Excel", excel_ir), ("XMind", xmind_ir)]
+    sources = [(name, ir) for name, ir in sources if ir is not None]
+    if require_consistency:
+        for index, (left_name, left) in enumerate(sources):
+            for right_name, right in sources[index + 1:]:
+                errors.extend(describe_ir_differences(
+                    left, right, left_name, right_name,
+                    include_tree_fields=(left_name, right_name) == ("Markdown", "XMind"),
+                    include_design_method=(left_name, right_name) == ("Excel", "XMind"),
+                ))
+    else:
+        for field, label in (("requirement_name", "需求名称"), ("release_date", "上线日期")):
+            values = [(name, ir["meta"].get(field)) for name, ir in sources]
+            if len({value for _name, value in values}) > 1:
+                errors.append(f"多源的{label}不一致。")
     if errors:
         return {}, errors, warnings
 
@@ -1899,15 +2705,14 @@ def merge_artifacts_to_ir(
         if errors:
             return {}, errors, warnings
 
-    if md_ir is not None and excel_ir is not None:
-        base = md_ir if primary == "markdown" else excel_ir
-        other = excel_ir if primary == "markdown" else md_ir
-    elif md_ir is not None:
-        base, other = md_ir, None
-    else:
-        base, other = excel_ir, None
-    if other is None:
+    by_name = {"markdown": md_ir, "excel": excel_ir, "xmind": xmind_ir}
+    base = by_name.get(primary) or md_ir or xmind_ir or excel_ir
+    if base is None:
+        return {}, ["无法确定合并输入源。"], warnings
+    if len(sources) == 1:
         return base, errors, warnings
+
+    other = next((ir for name, ir in sources if ir is not base), None)
 
     other_cases = {case["id"]: case for case in other["cases"] if case["id"]}
     for case in base["cases"]:
@@ -1957,6 +2762,19 @@ def merge_artifacts_to_ir(
         for field in ("title", "requirement_name", "release_date"):
             if md_ir["meta"].get(field):
                 base["meta"][field] = md_ir["meta"][field]
+    if xmind_ir is not None:
+        for case in base["cases"]:
+            counterpart = next((item for item in xmind_ir["cases"] if item["id"] == case["id"]), None)
+            if counterpart:
+                if not case.get("design_method"):
+                    case["design_method"] = counterpart.get("design_method", "")
+                if not case.get("group"):
+                    case["group"] = counterpart.get("group", "")
+                if not case.get("polarity"):
+                    case["polarity"] = counterpart.get("polarity", "")
+        for field in ("coverage", "notes", "sheet_name"):
+            if xmind_ir["meta"].get(field) and not base["meta"].get(field):
+                base["meta"][field] = xmind_ir["meta"][field]
 
     return base, errors, warnings
 
@@ -2227,13 +3045,16 @@ def _merged_sources(
     ids: list[str],
     trace_ids: list[str] | None,
     list_catalog: bool = False,
+    xmind_sheetnames: list[str] | None = None,
 ) -> list[str]:
-    """Merge several parsed artifacts into one summary (Markdown > Excel > IR)."""
-    priority = {"Markdown": 0, "Excel": 1, "Baseline IR": 2}
+    """Merge sources by priority: Markdown > Excel > XMind > Baseline IR."""
+    priority = {"Markdown": 0, "Excel": 1, "XMind": 2, "Baseline IR": 3}
     sources = sorted(artifacts, key=lambda item: priority.get(item[0], 99))
     lines = ["=== 合并摘要（" + " + ".join(name for name, _ in sources) + "） ==="]
     if sheetnames:
         lines.append("工作表：" + "、".join(sheetnames))
+    if xmind_sheetnames:
+        lines.append("画布：" + "、".join(xmind_sheetnames))
 
     def first_meta(key: str) -> str:
         for _name, ir in sources:
@@ -2452,10 +3273,11 @@ def inspect_artifacts(
     trace_ids: list[str] | None = None,
     merged: bool = False,
     list_catalog: bool = False,
+    xmind_path: str | Path | None = None,
 ) -> tuple[list[str], list[str]]:
-    """Build a read-only summary of Markdown / Excel / IR artifacts."""
-    if markdown_path is None and excel_path is None and baseline_path is None:
-        return [], ["必须提供 --markdown、--excel 或 --baseline 至少一个。"]
+    """Build a read-only summary of Markdown / Excel / XMind / Baseline IR artifacts."""
+    if markdown_path is None and excel_path is None and baseline_path is None and xmind_path is None:
+        return [], ["必须提供 --markdown、--excel、--xmind 或 --baseline 至少一个。"]
 
     lines: list[str] = []
     errors: list[str] = []
@@ -2463,6 +3285,7 @@ def inspect_artifacts(
     wanted_traces = [value for value in (trace_ids or []) if value]
     artifacts: list[tuple[str, dict[str, Any]]] = []
     sheetnames: list[str] | None = None
+    xmind_sheetnames: list[str] | None = None
 
     if baseline_path is not None:
         try:
@@ -2508,11 +3331,27 @@ def inspect_artifacts(
                 lines.extend(sheet_lines)
                 lines.append("")
 
+    if xmind_path is not None:
+        ir, xmind_errors, _warnings, parsed_sheetnames = _parse_xmind_with_sheets(
+            xmind_path, sheet_name=sheet_name, strict_count=False
+        )
+        if xmind_errors:
+            errors.extend(f"XMind: {message}" for message in xmind_errors)
+        else:
+            xmind_sheetnames = parsed_sheetnames
+            artifacts.append(("XMind", ir))
+            if not merged:
+                sheet_lines = _inspect_summary(ir, "XMind", wanted, wanted_traces, list_catalog)
+                sheet_lines.insert(1, "画布：" + "、".join(parsed_sheetnames))
+                lines.extend(sheet_lines)
+                lines.append("")
+
     if merged:
         if len(artifacts) >= 2:
             lines.extend(
                 _merged_sources(
-                    artifacts, sheetnames, wanted, wanted_traces, list_catalog
+                    artifacts, sheetnames, wanted, wanted_traces, list_catalog,
+                    xmind_sheetnames=xmind_sheetnames,
                 )
             )
         elif artifacts:
@@ -2522,6 +3361,8 @@ def inspect_artifacts(
             )
             if sheetnames:
                 merged_lines.insert(1, "工作表：" + "、".join(sheetnames))
+            elif xmind_sheetnames:
+                merged_lines.insert(1, "画布：" + "、".join(xmind_sheetnames))
             lines.extend(merged_lines)
 
     while lines and not lines[-1]:
@@ -2666,6 +3507,7 @@ def main(argv: list[str] | None = None) -> int:
     export = subparsers.add_parser("export", help="从现有交付物导出 IR")
     export.add_argument("--markdown")
     export.add_argument("--excel")
+    export.add_argument("--xmind")
     export.add_argument("--sheet-name", default="测试用例")
     export.add_argument("--output", required=True)
     export.add_argument("--force", action="store_true")
@@ -2681,6 +3523,7 @@ def main(argv: list[str] | None = None) -> int:
     inspect = subparsers.add_parser("inspect", help="只读打印产物摘要")
     inspect.add_argument("--markdown")
     inspect.add_argument("--excel")
+    inspect.add_argument("--xmind")
     inspect.add_argument("--baseline")
     inspect.add_argument("--sheet-name", default="测试用例")
     inspect.add_argument("--ids", help="逗号分隔的用例 ID，打印明细")
@@ -2693,7 +3536,7 @@ def main(argv: list[str] | None = None) -> int:
     inspect.add_argument(
         "--merged",
         action="store_true",
-        help="多源合并为单一摘要（Markdown > Excel > Baseline IR）",
+        help="多源合并为单一摘要（Markdown > Excel > XMind > Baseline IR）",
     )
 
     cleanup = subparsers.add_parser("cleanup", help="安全清理临时 IR 文件")
@@ -2713,6 +3556,7 @@ def main(argv: list[str] | None = None) -> int:
                 markdown_path=args.markdown,
                 excel_path=args.excel,
                 baseline_path=args.baseline,
+                xmind_path=args.xmind,
                 sheet_name=args.sheet_name,
                 ids=[value for value in ids if value],
                 trace_ids=[value for value in trace_ids if value],
@@ -2791,6 +3635,7 @@ def main(argv: list[str] | None = None) -> int:
             ir, errors, warnings = merge_artifacts_to_ir(
                 md_path=args.markdown,
                 excel_path=args.excel,
+                xmind_path=args.xmind,
                 sheet_name=args.sheet_name,
                 require_consistency=True,
             )

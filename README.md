@@ -1,15 +1,15 @@
 # test-case-generation
 
-一套用于生成 Markdown / Excel 测试用例的可复用工作流与规范，适用于 AI 助手、Agent 或人工执行。
+一套用于生成 Markdown / Excel / XMind 测试用例的可复用工作流与规范，适用于 AI 助手、Agent 或人工执行。
 
 本 README 面向使用者和维护者，只做导航与上手说明；执行流程以 [SKILL.md](SKILL.md) 为准，设计规则以 [references/test-rules.md](references/test-rules.md) 为准，格式以 `references/` 下对应文档为准。
 
 ## 适用场景
 
 - 已提供需求材料，需要拆分功能点并生成可执行、可验证、可追溯的测试用例。
-- 需要输出 Markdown 或 Excel（`.xlsx`）格式的用例文件。
+- 需要输出 Markdown、Excel（`.xlsx`）或 XMind（`.xmind`）格式的用例文件。
 - 同一次需求需要同时输出多种格式（统一写入单一临时 IR，由脚本确定性渲染）。
-- 维护本技能已生成的用例：处理需求变更、落位待确认项回复、同步双格式改稿并执行规范校验；具体流程见 [SKILL.md](SKILL.md)。
+- 维护本技能已生成的用例：处理需求变更、落位待确认项回复、同步多格式改稿并执行规范校验；具体流程见 [SKILL.md](SKILL.md)。
 
 不适用于仅做需求评审、测试分析、测试计划或缺陷分析，以及未提供需求材料与目标用例文件的泛泛测试用例咨询。
 
@@ -22,11 +22,12 @@
 | 格式 | 默认文件名 | 说明 |
 | :--- | :--- | :--- |
 | Markdown | `测试用例-{上线日期}-{需求名称}.md` | 任务清单树，含 5 个内容字段与文档内需求追溯 |
+| XMind | `测试用例-{上线日期}-{需求名称}.xmind` | 现代 XMind 多画布逻辑图：测试用例、需求追溯及条件待确认项 |
 | Excel | `测试用例-{上线日期}-{需求名称}.xlsx` | 11 列用例表 + `生成说明` + `需求追溯`，有待确认项时增加 `待确认项` 工作表 |
 
-用户未指定格式时默认 Markdown。输出路径优先级：用户指定目录或完整文件名 → 项目已有 `TCD/{上线日期}/{格式}/` 约定 → 询问用户。`{格式}` 取 `Markdown` 或 `Excel`。`{上线日期}` 为 `YYYY-MM-DD`；用户确认不使用具体日期时写 `未指定日期`。
+用户未指定格式时默认 Markdown。输出路径优先级：用户指定目录或完整文件名 → 项目已有 `TCD/{上线日期}/{格式}/` 约定 → 询问用户。`{格式}` 取 `Markdown`、`Excel` 或 `XMind`。`{上线日期}` 为 `YYYY-MM-DD`；用户确认不使用具体日期时写 `未指定日期`。
 
-**交付目录只保留最终的 `.md` / `.xlsx`**：追溯与待确认数据已内嵌在两种格式中，不再生成矩阵 JSON 或临时 IR；产物无未解决的 `待确认` 且汇报中无待裁决后续变更时，用 `case_baseline.py cleanup --baseline "<ir.json>"` 在 `inspect` 抽查闭环后清理；仍有待确认或待裁决项时保留 IR 至确认完成。
+**交付目录只保留最终的 `.md` / `.xlsx` / `.xmind`**：追溯与待确认数据已内嵌在各格式中，不再生成矩阵 JSON 或临时 IR；产物无未解决的 `待确认` 且汇报中无待裁决后续变更时，用 `case_baseline.py cleanup --baseline "<ir.json>"` 在 `inspect` 抽查闭环后清理；仍有待确认或待裁决项时保留 IR 至确认完成。
 
 ## 目录结构
 
@@ -39,21 +40,25 @@ test-case-generation/
 │   ├── test-rules.md              # 测试设计、优先级、ID、待确认等业务规则
 │   ├── traceability-matrix.md     # 需求追溯与待确认规范
 │   ├── markdown-format.md         # Markdown 结构、字段与校验
+│   ├── xmind-format.md
 │   └── excel-format.md            # Excel 11 列与 3/4 工作表布局
 ├── assets/
 │   ├── md-test-case-template.md
 │   ├── excel-test-case-template.xlsx
+│   ├── xmind-test-case-template.xmind
 │   └── example-cases-baseline.json  # 合并 IR 结构示例
 ├── scripts/
 │   ├── case_baseline.py           # IR 校验、导出、抽查、补号、重排
-│   ├── render_cases.py            # 从临时 IR 一键渲染 Markdown / Excel
+│   ├── render_cases.py            # 从临时 IR 一键渲染 Markdown / Excel / XMind
 │   ├── render_markdown_cases.py   # Markdown 渲染器
 │   ├── create_excel_cases.py      # Excel 工作簿构建器
-│   ├── sync_artifacts.py          # 人工改 Markdown 后同步两种产物
+│   ├── sync_artifacts.py          # 人工改 Markdown 后同步多格式产物
 │   ├── traceability_matrix.py     # 追溯条目校验与关联汇总
 │   ├── validation_utils.py        # 生成器与校验器共享工具
 │   ├── validate_markdown_lists.py
 │   ├── validate_excel_cases.py
+│   ├── render_xmind_cases.py
+│   ├── validate_xmind_cases.py
 │   └── validate_traceability_bundle.py
 ├── tests/
 │   └── test_scripts.py            # 脚本自动回归测试
@@ -75,11 +80,12 @@ test-case-generation/
 
 以下命令中的 `{本目录}` 指本 README 所在目录，不要按当前项目工作目录拼接；均为单行命令。
 
-从临时 IR 生成两种格式（推荐入口）：
+从临时 IR 生成一种或多种格式（推荐入口）：
 
 ```bash
-python "{本目录}/scripts/render_cases.py" --baseline "<ir.json>" --markdown "<输出.md>" --excel "<输出.xlsx>" [--assign-ids [--id-prefix ...]]
+python "{本目录}/scripts/render_cases.py" --baseline "<ir.json>" --markdown "<输出.md>" --excel "<输出.xlsx>" [--xmind "<输出.xmind>"] [--assign-ids [--id-prefix ...]]
 python "{本目录}/scripts/render_cases.py" --baseline "<ir.json>" --markdown "<输出.md>" --force [--assign-ids [--id-prefix ...]]
+python "{本目录}/scripts/render_cases.py" --baseline "<ir.json>" --xmind "<输出.xmind>" [--force]
 ```
 
 渲染成功后先用 `inspect` 抽查，当产物无未解决的 `待确认`、汇报中无待裁决后续变更且抽查无误后，再清理临时 IR（仍有待确认或待裁决项时保留至确认收敛）：
@@ -95,6 +101,7 @@ python "{本目录}/scripts/case_baseline.py" cleanup --baseline "<ir.json>"
 
 ```bash
 python "{本目录}/scripts/case_baseline.py" export --markdown "<文件.md>" --excel "<文件.xlsx>" [--sheet-name "测试用例"] --output "<ir.json>" --force
+python "{本目录}/scripts/case_baseline.py" export --xmind "<文件.xmind>" --output "<ir.json>" --force
 python "{本目录}/scripts/case_baseline.py" check --baseline "<ir.json>" [--require-excel-fields]
 python "{本目录}/scripts/case_baseline.py" check --baseline "<ir.json>" --draft [--assign-ids] [--id-prefix ...] [--require-excel-fields]
 ```
@@ -110,16 +117,16 @@ python "{本目录}/scripts/case_baseline.py" inspect --markdown "<文件.md>"
 python "{本目录}/scripts/case_baseline.py" inspect --excel "<文件.xlsx>" [--sheet-name "测试用例"] --ids TC-XXX-001,TC-XXX-002
 python "{本目录}/scripts/case_baseline.py" inspect --markdown "<文件.md>" --trace-ids TRACE-XXX-001,TRACE-XXX-002
 python "{本目录}/scripts/case_baseline.py" inspect --markdown "<文件.md>" --excel "<文件.xlsx>" [--sheet-name "测试用例"] --merged --ids TC-XXX-001 --trace-ids TRACE-XXX-001
-python "{本目录}/scripts/case_baseline.py" inspect --markdown "<文件.md>" --excel "<文件.xlsx>" [--sheet-name "测试用例"] --merged --list
+python "{本目录}/scripts/case_baseline.py" inspect --markdown "<文件.md>" --excel "<文件.xlsx>" --xmind "<文件.xmind>" [--sheet-name "测试用例"] --merged --list
 ```
 
 `--ids` 明细含模块、分组、极性及前置操作、测试数据、测试步骤、预期结果与后置操作；Excel 单源遇到缺少分组或极性时会附提示。`--trace-ids` 明细含状态、来源、定位，已覆盖条目附规则与关联用例，待确认条目附未明确项、当前测试假设与确认问题。`--list` 在摘要后、明细前追加 `=== 用例目录 ===`（`ID | 模块 | 类型 | 优先级 | 标题`）与 `=== 追溯目录 ===`（`追溯 ID | 状态 | 关联用例`），一次核对全量 ID↔标题映射；Baseline IR 单源按渲染树序输出，追溯条目缺 `case_ids` 时按用例引用反推。摘要含 `补充说明`（Excel `生成说明` 的补充说明，用于核验删减留痕），待确认条目以单行四元组展示 `来源｜定位 / 未明确 / 假设 / 问题`。
 
 Markdown 不含覆盖范围、补充说明与设计方法字段：`--markdown` 单源摘要的这两行显示“以 Excel 生成说明为准”，用例明细的设计方法显示“Markdown 不含设计方法（以 Excel 为准）”。Excel 通过 C 列 `[{模块}] {用例标题}` 承载模块，`inspect --excel [--list]` 直接按模块统计并展示模块列。
 
-`--merged` 把多源合并成一份摘要（`Markdown > Excel > Baseline IR` 顺延取首个有效值，Markdown 不承载的覆盖范围/补充说明自动落到 Excel 或 IR），`--ids`/`--trace-ids` 明细也只输出一份；各源的需求名称、上线日期、用例总数、用例 ID、已覆盖数或待确认数不一致时输出 `警告：跨源摘要不一致（...）`。双格式交付推荐用它一次看全，避免只跑单源漏检 Excel。
+`--merged` 把多源合并成一份摘要（`Markdown > Excel > XMind > Baseline IR` 顺延取首个有效值，Markdown 不承载的覆盖范围/补充说明自动落到 Excel 或 IR），`--ids`/`--trace-ids` 明细也只输出一份；各源的需求名称、上线日期、用例总数、用例 ID、已覆盖数或待确认数不一致时输出 `警告：跨源摘要不一致（...）`。多格式交付推荐用它一次看全，避免只跑单源漏检 Excel。
 
-人工改完 Markdown 后补号、同步 Excel（存在缺失设计方法的用例时需提供，如新增用例或首次由 Markdown 生成 Excel）：
+人工改完 Markdown 后补号、同步 Excel 和/或 XMind（存在缺失设计方法的用例时需提供，如新增用例或首次由 Markdown 生成 Excel）：
 
 ```bash
 python "{本目录}/scripts/sync_artifacts.py" --from-markdown "<文件.md>" --excel "<文件.xlsx>" [--sheet-name "测试用例"] --assign-ids [--id-prefix ...] --default-design-method "等价类划分"
@@ -140,19 +147,19 @@ python "{本目录}/scripts/case_baseline.py" renumber --baseline "<ir.json>" [-
 ```bash
 python "{本目录}/scripts/validate_markdown_lists.py" "<文件.md>" [--baseline "<ir.json>"] [--fix]
 python "{本目录}/scripts/validate_excel_cases.py" "<文件.xlsx>" [--sheet-name "测试用例"]
-python "{本目录}/scripts/validate_traceability_bundle.py" --markdown "<文件.md>" --excel "<文件.xlsx>" [--baseline "<ir.json>"] [--sheet-name "测试用例"] [--coverage-only]
+python "{本目录}/scripts/validate_traceability_bundle.py" --markdown "<文件.md>" --excel "<文件.xlsx>" [--xmind "<文件.xmind>"] [--baseline "<ir.json>"] [--sheet-name "测试用例"] [--coverage-only]
 ```
 
-Markdown 与 `--baseline` 比对校验用例集合、逐条内容与追溯一致性；用例行序由 `render_cases.py` / `sync_artifacts.py` 统一生成，无需人工对齐；Excel 与 Markdown 的行序由 `validate_traceability_bundle.py` 交叉校验一致。
+Markdown 与 `--baseline` 比对校验用例集合、逐条内容与追溯一致性；用例行序由 `render_cases.py` / `sync_artifacts.py` 统一生成，无需人工对齐；Excel 与 Markdown 的行序由 `validate_traceability_bundle.py` 交叉校验一致；涉及 XMind 时同样检查三格式顺序与树结构。
 
 `render_cases.py` 与 `sync_artifacts.py` 都会先渲染到临时文件、全量校验，再备份并原子替换；任一写入失败会回滚并提示文件占用。渲染成功后会以 `提示：` 前缀向 `stderr` 输出非阻断结构警告（如 `post_operations`/`test_data` 仅填 `无`/`暂无`/`N/A` 占位词、模块与分组同名），这些不阻断出稿，按提示留空数组 `[]` 或删除冗余分组即可。`render_cases.py` 检测到输出已存在时默认拒绝覆盖，任务开始前已存在的文件须用户确认后追加 `--force`；同一轮内覆盖本次刚生成的文件无需重复确认。`sync_artifacts.py` 属维护模式，用户提出更新即授权覆盖指定文件。
 
-**Excel 被占用时**：脚本会提示“文件被占用”并回滚，临时 IR 保留在原处。关闭 Excel/WPS 后原样重跑同一条命令即可，不要改成只写 Markdown 或另存候选文件——那会让两种格式不同步。只读文件与目录权限不足会分别提示“文件不可写”与“输出目录不可写”。
+**Excel 或 XMind 被占用时**：脚本会提示“文件被占用”并回滚，临时 IR 保留在原处。关闭 Excel/WPS/XMind 后原样重跑同一条命令即可，不要改成只写 Markdown 或另存候选文件——那会让目标格式不同步。只读文件与目录权限不足会分别提示“文件不可写”与“输出目录不可写”。
 
 ## 运行环境
 
 - Python 3.10+，按本机命令使用 `python` 或 `python3`。
-- Markdown 仅需标准库；生成或校验 Excel 需要 `openpyxl`：
+- Markdown 仅需标准库；XMind 仅需标准库；生成或校验 Excel 需要 `openpyxl`：
 
   ```bash
   pip install -r "{本目录}/requirements.txt"
@@ -164,6 +171,7 @@ Markdown 与 `--baseline` 比对校验用例集合、逐条内容与追溯一致
 
 - 通用设计规则（功能点拆分、测试类型、优先级、边界、断言、数据隔离、ID 稳定、待确认收敛等）见 [测试规则](references/test-rules.md)。
 - Markdown：`- [ ]` 任务树；用例行写 `[{测试类型}] {正向|反向}-{标题}-{P0..P4}`，层级为模块 → 可选子模块 → 用例；下一行是 `> [TC-ID] 追溯: TRACE-ID`；5 个内容字段按 前置操作 → 测试数据 → 测试步骤 → 预期结果 → 后置操作 排列；文末 `## 需求追溯` / `### 需求追溯表`，有待确认项时增加 `### 待确认项`。详见 [Markdown 规范](references/markdown-format.md)。
+- XMind：现代 `.xmind` 多画布逻辑图；主画布树为模块 → 可选子模块 → 用例，`labels[0]` 保存测试类型；包含需求追溯和条件待确认项画布。详见 [XMind 规范](references/xmind-format.md)。
 - Excel：11 列固定表头（追溯 ID、用例 ID、用例标题、用例类型、设计方法、优先级、前置操作、测试数据、测试步骤、预期结果、后置操作），C 列用 `[{模块}] {用例标题}` 格式承载模块；`测试用例` / `生成说明` / `需求追溯` 三个工作表，有待确认项时增加 `待确认项`；仅纯文本，不含公式。详见 [Excel 规范](references/excel-format.md)。
 - 用例 ID 为 `TC-{需求简写}-{3 位流水号}`，是永久主键：删除可跳号，新增取最大值 +1；首轮对外汇报后默认保持稳定，未经用户明确指令定稿/重排不得擅自重排（详见[测试规则](references/test-rules.md#用例-id-稳定策略)）。
 - 追溯条目用 `待覆盖`、`已覆盖`、`待确认` 管理，内嵌在产物中并与用例双向关联；交付前不得残留 `待覆盖`。详见 [需求追溯与待确认规范](references/traceability-matrix.md)。
@@ -172,7 +180,7 @@ Markdown 与 `--baseline` 比对校验用例集合、逐条内容与追溯一致
 
 **提示缺少 openpyxl**
 
-执行 `pip install -r "{本目录}/requirements.txt"`；若环境不允许安装，可只输出 Markdown。Excel 必须安装 `openpyxl` 才能生成与校验。
+执行 `pip install -r "{本目录}/requirements.txt"`；若环境不允许安装，可只输出 Markdown 与 XMind。Excel 必须安装 `openpyxl` 才能生成与校验；XMind 不依赖该包。
 
 **找不到校验脚本**
 
@@ -186,9 +194,13 @@ Markdown 与 `--baseline` 比对校验用例集合、逐条内容与追溯一致
 
 优先检查：工作表是否齐全、主表是否恰好 `A1:K1` 合并、主表 `A1` 标题是否为 `测试用例 - {日期} - [{需求名称}]` 且日期与需求名称和 `生成说明` 一致、C 列是否符合 `[{模块}] {用例标题}` 格式、表头是否为 11 列固定顺序、是否冻结 `A3`、筛选范围是否正确、是否存在公式、`生成说明` 的 `用例数量` 是否与实际行数一致、追溯表是否至少 1 行数据。
 
+**XMind 校验失败**
+
+使用 `validate_xmind_cases.py` 查看具体错误；检查归档是否包含规范要求的三项 JSON、画布名称与类别、主题层级、标签及追溯。XMind 客户端另存的文件可能包含缩略图等额外条目：可用 `case_baseline.py export --xmind` 导出后，经 `render_cases.py` 重渲染以恢复严格校验格式。
+
 **写入时提示文件被占用**
 
-Excel/WPS 打开着目标文件时，Windows 会阻止替换。关闭程序后原样重跑同一条命令；脚本已回滚且保留了临时 IR，不需要重新生成。用 `case_baseline.py inspect` 可先确认当前产物内容是否已是期望版本。
+Excel/WPS/XMind 打开着目标文件时，Windows 会阻止替换。关闭程序后原样重跑同一条命令；脚本已回滚且保留了临时 IR，不需要重新生成。用 `case_baseline.py inspect` 可先确认当前产物内容是否已是期望版本。
 
 **终端输出中文乱码**
 

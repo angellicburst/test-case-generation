@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Render a merged IR into Markdown and/or Excel and validate the result."""
+"""Render a merged IR into Markdown, Excel and/or XMind and validate the result."""
 
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ from case_baseline import (
 )
 from create_excel_cases import build_workbook_from_ir, save_workbook_atomic
 from render_markdown_cases import render_markdown
+from render_xmind_cases import build_xmind_bytes, save_xmind_atomic
 from validate_traceability_bundle import summarize, validate_bundle
 from validation_utils import (
     commit_files_atomic,
@@ -45,6 +46,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--baseline", required=True, help="合并 IR JSON 文件路径")
     parser.add_argument("--markdown", help="输出的 Markdown 文件路径")
     parser.add_argument("--excel", help="输出的 Excel 文件路径")
+    parser.add_argument("--xmind", help="输出的 XMind (.xmind) 文件路径")
     parser.add_argument("--assign-ids", action="store_true", help="自动为缺少 ID 的用例补号")
     parser.add_argument("--id-prefix", help="补号使用的需求简写前缀")
     parser.add_argument(
@@ -55,14 +57,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--force", action="store_true", help="输出文件已存在时确认覆盖")
     args = parser.parse_args(argv)
 
-    if args.markdown is None and args.excel is None:
-        parser.error("--markdown 与 --excel 至少指定一个。")
+    if args.markdown is None and args.excel is None and args.xmind is None:
+        parser.error("--markdown、--excel 与 --xmind 至少指定一个。")
 
     baseline_path = Path(args.baseline).expanduser().resolve()
     markdown_path = Path(args.markdown).expanduser().resolve() if args.markdown else None
     excel_path = Path(args.excel).expanduser().resolve() if args.excel else None
+    xmind_path = Path(args.xmind).expanduser().resolve() if args.xmind else None
 
-    for target in (markdown_path, excel_path):
+    for target in (markdown_path, excel_path, xmind_path):
         if target is None:
             continue
         if target.exists() and target.is_dir():
@@ -102,9 +105,10 @@ def main(argv: list[str] | None = None) -> int:
     staged: list[tuple[Path, Path]] = []
     staged_markdown: Path | None = None
     staged_excel: Path | None = None
+    staged_xmind: Path | None = None
     sheet_name = ir["meta"]["sheet_name"]
     try:
-        for target in (markdown_path, excel_path):
+        for target in (markdown_path, excel_path, xmind_path):
             if target is not None:
                 target.parent.mkdir(parents=True, exist_ok=True)
         if markdown_path is not None:
@@ -117,6 +121,11 @@ def main(argv: list[str] | None = None) -> int:
             save_workbook_atomic(build_workbook_from_ir(ir), temp)
             staged.append((excel_path, temp))
             staged_excel = temp
+        if xmind_path is not None:
+            temp = sibling_temp_path(xmind_path)
+            save_xmind_atomic(build_xmind_bytes(ir, sheet_name=sheet_name), temp)
+            staged.append((xmind_path, temp))
+            staged_xmind = temp
     except (OSError, RuntimeError, ValueError) as exc:
         for _target, temp in staged:
             try:
@@ -129,6 +138,7 @@ def main(argv: list[str] | None = None) -> int:
     bundle_errors = validate_bundle(
         markdown_path=staged_markdown,
         excel_path=staged_excel,
+        xmind_path=staged_xmind,
         sheet_name=sheet_name,
     )
     if bundle_errors:
@@ -183,7 +193,7 @@ def main(argv: list[str] | None = None) -> int:
     for warning in warnings:
         print(f"提示：{warning}", file=sys.stderr)
     cases, covered, pending = summarize(ir)
-    outputs = "、".join(str(path) for path in (markdown_path, excel_path) if path)
+    outputs = "、".join(str(path) for path in (markdown_path, excel_path, xmind_path) if path)
     print(
         f"已生成 {outputs}：共 {cases} 条用例，"
         f"已覆盖追溯 {covered} 条，待确认 {pending} 条。"
