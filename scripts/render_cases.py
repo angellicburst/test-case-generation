@@ -47,9 +47,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--markdown", help="输出的 Markdown 文件路径")
     parser.add_argument("--excel", help="输出的 Excel 文件路径")
     parser.add_argument("--xmind", help="输出的 XMind (.xmind) 文件路径")
-    parser.add_argument("--assign-ids", action="store_true", help="自动为缺少 ID 的用例补号")
+    parser.add_argument(
+        "--assign-ids",
+        action="store_true",
+        help="仅在本次渲染自动为缺少 ID 的用例补号、不回写临时 IR；需持久化回保留中的 IR 时请先运行 case_baseline.py assign-ids",
+    )
     parser.add_argument("--id-prefix", help="补号使用的需求简写前缀")
-    parser.add_argument("--force", action="store_true", help="输出文件已存在时确认覆盖")
+    parser.add_argument(
+        "--force", action="store_true", help="输出文件已存在且经用户确认覆盖后使用"
+    )
     args = parser.parse_args(argv)
 
     if args.markdown is None and args.excel is None and args.xmind is None:

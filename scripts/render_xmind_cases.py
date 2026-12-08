@@ -312,12 +312,8 @@ def _json_bytes(payload: Any) -> bytes:
 def build_xmind_files(
     ir: dict[str, Any],
     sheet_name: str | None = None,
-    *,
-    include_legacy_xml: bool = False,
 ) -> dict[str, bytes]:
     """Build the ordered ``.xmind`` archive entries for ``ir``."""
-    if include_legacy_xml:
-        raise NotImplementedError("当前版本暂未启用 XMind 8 content.xml 双写扩展")
     errors = validate_baseline(ir, require_design_method=True)
     if errors:
         raise ValueError("IR 校验失败:\n" + "\n".join(errors))

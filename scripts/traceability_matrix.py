@@ -83,9 +83,7 @@ def validate_traceability_entries(
     已覆盖 entries are not judged here because ``sync_traceability_from_cases``
     recomputes them from each case's ``traceability_refs``.
     """
-    if isinstance(raw_entries, dict):
-        candidates = list(raw_entries.values())
-    elif isinstance(raw_entries, (list, tuple)):
+    if isinstance(raw_entries, (list, tuple)):
         candidates = list(raw_entries)
     else:
         return {}, ["追溯条目必须为数组。"]
@@ -302,13 +300,7 @@ def sync_traceability_from_cases(
     entries: dict[str, dict[str, Any]] = {}
     errors: list[str] = []
     warnings: list[str] = []
-    if isinstance(traceability, dict):
-        source_entries: list[Any] = []
-        for key, value in traceability.items():
-            if isinstance(value, dict) and not _text_field(value.get("id")):
-                value = {**value, "id": key}
-            source_entries.append(value)
-    elif isinstance(traceability, (list, tuple)):
+    if isinstance(traceability, (list, tuple)):
         source_entries = list(traceability)
     else:
         return {}, ["追溯条目必须为数组。"], []

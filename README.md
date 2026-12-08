@@ -27,7 +27,7 @@
 
 用户未指定格式时默认 Markdown。输出路径优先级：用户指定目录或完整文件名 → 项目已有 `TCD/{上线日期}/{格式}/` 约定 → 询问用户。`{格式}` 取 `Markdown`、`Excel` 或 `Xmind`（目录名统一为 `Xmind`，正文术语仍写 XMind）。`{上线日期}` 为 `YYYY-MM-DD`；用户确认不使用具体日期时写 `未指定日期`。
 
-**交付目录只保留最终的 `.md` / `.xlsx` / `.xmind`**：追溯与待确认数据已内嵌在各格式中，不再生成矩阵 JSON 或临时 IR；产物无未解决的 `待确认` 且汇报中无待裁决后续变更时，用 `case_baseline.py cleanup --baseline "<ir.json>"` 在 `inspect` 抽查闭环后清理；仍有待确认或待裁决项时保留 IR 至确认完成。
+**交付目录只保留最终的 `.md` / `.xlsx` / `.xmind`**：追溯与待确认数据已内嵌在各格式中，不生成独立矩阵 JSON，不保留临时 IR；产物无未解决的 `待确认` 且汇报中无待裁决后续变更时，用 `case_baseline.py cleanup --baseline "<ir.json>"` 在 `inspect` 抽查闭环后清理；仍有待确认或待裁决项时保留 IR 至确认完成。
 
 ## 目录结构
 
@@ -39,15 +39,16 @@ test-case-generation/
 ├── references/
 │   ├── test-rules.md              # 测试设计、优先级、ID、待确认等业务规则
 │   ├── traceability-matrix.md     # 需求追溯与待确认规范
-│   ├── markdown-format.md         # Markdown 结构、字段与校验
-│   ├── xmind-format.md
-│   └── excel-format.md            # Excel 11 列与 3/4 工作表布局
+│   ├── markdown-format.md         # Markdown 结构、字段与维护
+│   ├── xmind-format.md            # XMind 画布、节点与维护
+│   └── excel-format.md            # Excel 11 列、工作表与参数约定
 ├── assets/
-│   ├── md-test-case-template.md
-│   ├── excel-test-case-template.xlsx
-│   ├── xmind-test-case-template.xmind
+│   ├── md-test-case-template.md     # Markdown 测试用例模板
+│   ├── excel-test-case-template.xlsx  # Excel 测试用例模板
+│   ├── xmind-test-case-template.xmind  # XMind 测试用例模板
 │   └── example-cases-baseline.json  # 合并 IR 结构示例
 ├── scripts/
+│   ├── audit_office_inputs.py     # 只读审计 .docx/.xlsx 批注、脚注、媒体与正文
 │   ├── case_baseline.py           # IR 校验、导出、抽查、补号、重排
 │   ├── render_cases.py            # 从临时 IR 一键渲染 Markdown / Excel / XMind
 │   ├── render_markdown_cases.py   # Markdown 渲染器
@@ -55,15 +56,13 @@ test-case-generation/
 │   ├── sync_artifacts.py          # 人工改 Markdown 后同步多格式产物
 │   ├── traceability_matrix.py     # 追溯条目校验与关联汇总
 │   ├── validation_utils.py        # 生成器与校验器共享工具
-│   ├── validate_markdown_lists.py
-│   ├── validate_excel_cases.py
-│   ├── render_xmind_cases.py
-│   ├── validate_xmind_cases.py
-│   └── validate_traceability_bundle.py
-├── tests/
-│   └── test_scripts.py            # 脚本自动回归测试
-└── evals/
-    └── evals.json                 # 代理行为评测用例
+│   ├── validate_markdown_lists.py # Markdown 格式校验与 --fix 列表修复
+│   ├── validate_excel_cases.py    # Excel 工作簿格式与追溯校验
+│   ├── render_xmind_cases.py      # XMind 归档渲染器
+│   ├── validate_xmind_cases.py    # XMind 归档安全、结构与追溯校验
+│   └── validate_traceability_bundle.py  # 多格式跨源一致性与追溯闭环校验
+└── tests/
+    └── test_scripts.py            # 脚本自动回归测试
 ```
 
 ## 使用方式
@@ -122,7 +121,7 @@ python "{本目录}/scripts/case_baseline.py" inspect --markdown "<文件.md>" -
 python "{本目录}/scripts/case_baseline.py" inspect --markdown "<文件.md>" --excel "<文件.xlsx>" --merged --placeholders
 ```
 
-`--ids` 明细含模块、分组、极性及前置操作、测试数据、测试步骤、预期结果与后置操作；Excel 单源遇到缺少分组或极性时会附提示。`--trace-ids` 明细含状态、来源、定位，已覆盖条目附规则与关联用例，待确认条目附未明确项、当前测试假设与确认问题。`--list` 在摘要后、明细前追加 `=== 用例目录 ===`（`ID | 模块 | 类型 | 优先级 | 标题`）与 `=== 追溯目录 ===`（`追溯 ID | 状态 | 关联用例`），一次核对全量 ID↔标题映射；Baseline IR 单源按渲染树序输出，追溯条目缺 `case_ids` 时按用例引用反推。`--search` 在所选源（含 `--merged` 合并结果）中按用例字段搜索并打印命中 ID 与命中字段，是旧口径全局回扫的首选；`--placeholders` 列出占位 ID 及含 `[待确认]`/待补充/TODO/TBD 的字段。摘要含 `补充说明`（Excel `生成说明` 的补充说明，用于核验删减留痕），待确认条目以单行四元组展示 `来源｜定位 / 未明确 / 假设 / 问题`；有结构或均衡告警（同名分组、占位词、步骤数 >7、P0/P4 失衡）时另行输出 `提示：`。
+`--ids` 明细含模块、分组、极性及前置操作、测试数据、测试步骤、预期结果与后置操作；`--list` 追加全量用例与追溯目录；`--search` 按用例字段搜索命中 ID 与字段；`--placeholders` 列出占位 ID 及待补项；摘要含 `补充说明` 与单行待确认四元组；只读体检发现结构或均衡问题（同名分组、TODO/TBD 占位词、步骤数 >7、P0/P4 失衡）时输出 `提示：`。参数详见 `case_baseline.py inspect --help`。
 
 Markdown 不含覆盖范围、补充说明与设计方法字段：`--markdown` 单源摘要的这两行显示“以 Excel 生成说明为准”，用例明细的设计方法显示“Markdown 不含设计方法（以 Excel 为准）”。Excel 通过 C 列 `[{模块}] {用例标题}` 承载模块，`inspect --excel [--list]` 直接按模块统计并展示模块列。
 
@@ -158,7 +157,7 @@ python "{本目录}/scripts/validate_traceability_bundle.py" --markdown "<文件
 
 Markdown 与 `--baseline` 比对校验用例集合、逐条内容与追溯一致性；Excel 与 `--baseline` 在结构校验之外比对用例集合、逐条内容（含 `design_method`）、用例顺序及 `coverage`/`notes`；用例行序由 `render_cases.py` / `sync_artifacts.py` 统一生成，无需人工对齐；Excel 与 Markdown 的行序由 `validate_traceability_bundle.py` 交叉校验一致；涉及 XMind 时同样检查三格式顺序与树结构。
 
-`render_cases.py` 与 `sync_artifacts.py` 都会先渲染到临时文件、全量校验，再备份并原子替换；任一写入失败会回滚并提示文件占用。渲染成功后会以 `提示：` 前缀向 `stderr` 输出非阻断结构警告（如 `post_operations`/`test_data` 仅填 `无`/`暂无`/`N/A` 占位词、模块与分组同名），这些不阻断出稿，按提示留空数组 `[]` 或删除冗余分组即可。`render_cases.py` 检测到输出文件已存在时默认拒绝覆盖，一律须经用户确认后追加 `--force`，不设同轮重渲染或来源豁免；`sync_artifacts.py` 属维护模式，用户提出更新即授权覆盖指定文件。
+`render_cases.py` 与 `sync_artifacts.py` 均先渲染至临时文件、全量校验后再原子替换；写入失败会回滚并保留临时 IR。对 `post_operations`/`test_data` 仅填 `无`/`暂无`/`N/A` 占位词或模块与分组同名的用例，校验与渲染阶段直接阻断报错，请留空数组 `[]` 或留空 `group`。`render_cases.py` 遇已存在目标一律须经用户确认后追加 `--force`；`sync_artifacts.py` 属维护模式，用户提出更新即授权覆盖指定文件。其余命令参数详见 [SKILL.md](SKILL.md) 与各脚本 `--help`。
 
 **Excel 或 XMind 被占用时**：脚本会提示“文件被占用”并回滚，临时 IR 保留在原处。关闭 Excel/WPS/XMind 后原样重跑同一条命令即可，不要改成只写 Markdown 或另存候选文件——那会让目标格式不同步。只读文件与目录权限不足会分别提示“文件不可写”与“输出目录不可写”。
 
@@ -215,7 +214,7 @@ Excel/WPS/XMind 打开着目标文件时，Windows 会阻止替换。关闭程�
 ## 维护约定
 
 - `SKILL.md` 负责流程，`references/` 负责规则与格式，`scripts/` 负责执行；同一规则只保留一个正文出处，其他位置用链接指向。
-- 修改脚本或格式后，至少验证一份 Markdown 用例、Excel 模板与脚本生成的 Excel 样例；代理行为评测按 `evals/evals.json` 逐条执行并人工复核业务语义。
+- 修改脚本或格式后，运行自动回归测试并至少验证一份 Markdown、Excel、XMind 模板及脚本生成的样例，再在真实业务场景中抽查业务语义。
 
 ### 自动回归测试
 
