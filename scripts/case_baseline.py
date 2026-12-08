@@ -248,8 +248,6 @@ def normalize_baseline(payload: Any) -> dict[str, Any]:
     raw_entries = payload.get("traceability")
     if isinstance(raw_entries, (list, tuple)):
         entries = [dict(entry) if isinstance(entry, dict) else entry for entry in raw_entries]
-    elif isinstance(raw_entries, dict):
-        entries = [dict(entry) if isinstance(entry, dict) else entry for entry in raw_entries.values()]
     else:
         entries = []
     raw_cases = payload.get("cases")
@@ -348,8 +346,14 @@ def validate_baseline(
     if _contains_marker(payload.get("traceability")):
         errors.append("traceability 不得保留 [待确认] 标记，请使用 status=待确认 条目。")
 
+    raw_traceability = payload.get("traceability")
+    trace_input = (
+        raw_traceability
+        if "traceability" in payload and not isinstance(raw_traceability, (list, tuple))
+        else ir["traceability"]
+    )
     entries, entry_errors = validate_traceability_entries(
-        ir["traceability"],
+        trace_input,
         allow_unassigned_ids=allow_unassigned_ids,
         allow_unsettled_links=allow_unsettled_coverage,
     )
@@ -455,6 +459,11 @@ def validate_baseline(
                 errors.append(
                     f"{label}（{case_id or '无 ID'}）的 group 不得以“[”开头（保留为用例前置类型标签前缀）。"
                 )
+            if case["module"] and case["group"] == case["module"]:
+                errors.append(
+                    f"{label}（{case_id or '无 ID'}）的 group 不得与 module（{case['module']}）同名，"
+                    "无子模块时请将 group 留空 \"\"。"
+                )
             if case["group"] in ALLOWED_CASE_TYPES:
                 errors.append(
                     f"{label}（{case_id or '无 ID'}）的 group 不能使用测试类型名"
@@ -496,6 +505,18 @@ def validate_baseline(
         for field in REQUIRED_FIELDS:
             if not case[FIELD_KEY_MAP[field]]:
                 errors.append(f"{label}（{case_id}）缺少必填字段“{field}”的内容。")
+        for field in ("test_data", "post_operations"):
+            items = case[field]
+            if len(items) == 1 and items[0].strip().lower() in PLACEHOLDER_ITEM_WORDS:
+                if field == "post_operations":
+                    errors.append(
+                        f"{label}（{case_id or '无 ID'}）的 post_operations 不得仅填占位词“{items[0]}”，无后置操作请写 []。"
+                    )
+                else:
+                    errors.append(
+                        f"{label}（{case_id or '无 ID'}）的 test_data 不得仅填占位词“{items[0]}”，"
+                        f"无测试数据请写 []；若确为业务枚举取值请注明字段名（如 [\"类型：{items[0]}\"]）。"
+                    )
 
         if require_design_method:
             if not case["design_method"]:
@@ -864,11 +885,7 @@ def canonicalize_case_traceability_refs(
     Unknown references sort last and duplicates are kept verbatim: both are
     validator errors, so the settler must not hide them by deduplicating.
     """
-    entries = (
-        traceability.values()
-        if isinstance(traceability, dict)
-        else traceability or []
-    )
+    entries = traceability if isinstance(traceability, (list, tuple)) else []
     rank: dict[str, int] = {}
     for index, entry in enumerate(entries):
         if not isinstance(entry, dict):
@@ -890,38 +907,6 @@ def canonicalize_case_traceability_refs(
 
 
 PLACEHOLDER_ITEM_WORDS = {"无", "无。", "暂无", "n/a", "none"}
-
-
-def collect_structure_warnings(cases: Any) -> list[str]:
-    """Return non-blocking warnings for redundant tree levels and placeholders."""
-    warnings: list[str] = []
-    seen: set[tuple[str, str]] = set()
-    if not isinstance(cases, (list, tuple)):
-        return warnings
-    placeholder_cases: dict[str, list[str]] = {"post_operations": [], "test_data": []}
-    for index, case in enumerate(cases, start=1):
-        if not isinstance(case, dict):
-            continue
-        module = _text(case.get("module"))
-        group = _text(case.get("group"))
-        if group and group == module and (module, group) not in seen:
-            seen.add((module, group))
-            warnings.append(
-                f"模块“{module}”下存在同名分组“{group}”，"
-                "无子分组时建议留空 group 避免冗余层级。"
-            )
-        for field in placeholder_cases:
-            items = normalize_list_items(case.get(field))
-            if len(items) == 1 and items[0].strip().lower() in PLACEHOLDER_ITEM_WORDS:
-                placeholder_cases[field].append(_text(case.get("id")) or f"(第 {index} 条)")
-    for field, case_ids in placeholder_cases.items():
-        if not case_ids:
-            continue
-        warnings.append(
-            f"以下用例的 {field} 仅填“无”类占位词（共 {len(case_ids)} 条："
-            f"{'、'.join(case_ids)}），无动作时建议留空数组 [] 省略该节点。"
-        )
-    return warnings
 
 
 def prepare_render_ir(
@@ -953,12 +938,10 @@ def prepare_render_ir(
     if assign_ids:
         assign_missing_ids(ir["cases"], id_prefix)
     ir["cases"] = canonical_tree_order(ir["cases"])
-    structure_warnings = collect_structure_warnings(ir["cases"])
 
     entries, sync_errors, warnings = sync_traceability_from_cases(
         ir["traceability"], ir["cases"]
     )
-    warnings = structure_warnings + warnings
     if sync_errors:
         return {}, sync_errors, warnings
     ir["traceability"] = canonical_traceability_order(list(entries.values()))
@@ -971,9 +954,7 @@ def prepare_render_ir(
 
 def _iter_raw_traceability_entries(raw: dict[str, Any]) -> list[dict[str, Any]]:
     raw_entries = raw.get("traceability")
-    if isinstance(raw_entries, dict):
-        entries = raw_entries.values()
-    elif isinstance(raw_entries, (list, tuple)):
+    if isinstance(raw_entries, (list, tuple)):
         entries = raw_entries
     else:
         return []
@@ -1082,7 +1063,9 @@ def renumber_cases(
         case["id"] = new_id
 
     order = {case["id"]: index for index, case in enumerate(cases)}
-    entries = traceability.values() if isinstance(traceability, dict) else traceability or []
+    if traceability is not None and not isinstance(traceability, (list, tuple)):
+        raise ValueError("追溯条目必须为数组。")
+    entries = traceability or []
     for entry in entries:
         if not isinstance(entry, dict) or entry.get("status") == "待确认":
             continue
@@ -1354,6 +1337,8 @@ def parse_markdown_text(
     text: str,
     allow_unassigned_ids: bool = False,
     strict_count: bool = True,
+    *,
+    require_non_empty_cases: bool = False,
 ) -> tuple[dict[str, Any], list[str], list[str]]:
     """Parse Markdown document text into the merged IR."""
     lines = text.splitlines()
@@ -1693,6 +1678,8 @@ def parse_markdown_text(
     elif declared_counts[0] != len(cases) and not (malformed_case_detected and not cases):
         message = f"用例数量声明为 {declared_counts[0]} 条，实际解析到 {len(cases)} 条。"
         (errors if strict_count else warnings).append(message)
+    if require_non_empty_cases and not cases and not malformed_case_detected:
+        errors.append("文档未包含任何有效用例任务项（cases 必须为非空数组）。")
 
     entries = _parse_traceability_section(
         trace_lines, errors, require_covered_table=len(separators) == 1
@@ -1715,13 +1702,20 @@ def parse_markdown_to_ir(
     md_path: str | Path,
     allow_unassigned_ids: bool = False,
     strict_count: bool = True,
+    *,
+    require_non_empty_cases: bool = False,
 ) -> tuple[dict[str, Any], list[str], list[str]]:
     path = Path(md_path)
     try:
         text = path.read_text(encoding="utf-8-sig")
     except (OSError, UnicodeDecodeError) as exc:
         return {}, [f"无法读取 Markdown 文件: {path}（{exc}）"], []
-    return parse_markdown_text(text, allow_unassigned_ids, strict_count)
+    return parse_markdown_text(
+        text,
+        allow_unassigned_ids,
+        strict_count,
+        require_non_empty_cases=require_non_empty_cases,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -2652,7 +2646,6 @@ def _parse_xmind_from_content(
             _parse_xmind_traceability_sheet(pending_sheet, "待确认", errors)
         )
 
-    warnings.extend(collect_structure_warnings(cases))
     ir = {
         "schema_version": SCHEMA_VERSION,
         "meta": meta,
@@ -3623,7 +3616,7 @@ def _health_lines(cases: list[dict[str, Any]], prefix: str = "") -> list[str]:
         if group and group == module:
             add(
                 f"模块“{module}”下存在同名分组“{group}”，"
-                "无子分组时建议留空 group 避免冗余层级。"
+                "无子分组时必须留空 group。"
             )
         for field, label in INSPECT_CASE_FIELDS:
             texts = _case_field_texts(case, field)
@@ -3910,12 +3903,10 @@ def _cli_raw_guard(raw: Any, require_all: bool) -> list[str]:
 
     entries = raw.get("traceability")
     if "traceability" in raw and entries is not None:
-        if isinstance(entries, dict):
-            raw_entries = list(entries.values())
-        elif isinstance(entries, (list, tuple)):
+        if isinstance(entries, (list, tuple)):
             raw_entries = list(entries)
         else:
-            errors.append("traceability 必须是数组或对象。")
+            errors.append("traceability 必须是数组。")
             raw_entries = []
         for index, entry in enumerate(raw_entries, start=1):
             if not isinstance(entry, dict):
@@ -3941,8 +3932,12 @@ def main(argv: list[str] | None = None) -> int:
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     check = subparsers.add_parser("check", help="校验 IR 文件")
-    check.add_argument("--baseline", required=True)
-    check.add_argument("--require-excel-fields", action="store_true")
+    check.add_argument("--baseline", required=True, help="待校验的合并 IR JSON 文件路径")
+    check.add_argument(
+        "--require-excel-fields",
+        action="store_true",
+        help="强制要求全部用例包含合法的 design_method（用于 Excel/XMind 校验）",
+    )
     check.add_argument(
         "--draft",
         action="store_true",
@@ -3956,29 +3951,48 @@ def main(argv: list[str] | None = None) -> int:
     check.add_argument("--id-prefix", help="与 --draft --assign-ids 连用的用例 ID 前缀")
 
     export = subparsers.add_parser("export", help="从现有交付物导出 IR")
-    export.add_argument("--markdown")
-    export.add_argument("--excel")
-    export.add_argument("--xmind")
-    export.add_argument("--sheet-name", default="测试用例")
-    export.add_argument("--output", required=True)
-    export.add_argument("--force", action="store_true")
+    export.add_argument("--markdown", help="输入的 Markdown 用例文件路径")
+    export.add_argument("--excel", help="输入的 Excel (.xlsx) 用例文件路径")
+    export.add_argument("--xmind", help="输入的 XMind (.xmind) 用例文件路径")
+    export.add_argument(
+        "--sheet-name",
+        default="测试用例",
+        help="主工作表/主画布名称（默认“测试用例”）",
+    )
+    export.add_argument(
+        "--output",
+        required=True,
+        help="导出的合并 IR JSON 输出路径（保留派生字段 meta.title 与 case_ids）",
+    )
+    export.add_argument(
+        "--force",
+        action="store_true",
+        help="输出 IR 文件已存在且确认覆盖时使用",
+    )
 
     assign = subparsers.add_parser("assign-ids", help="为 IR 中缺失的用例补号")
-    assign.add_argument("--baseline", required=True)
-    assign.add_argument("--id-prefix")
+    assign.add_argument("--baseline", required=True, help="待补号并原地写回的临时 IR JSON 路径")
+    assign.add_argument("--id-prefix", help="补号使用的需求简写前缀（格式 TC-{2..8位大写字母数字}）")
 
     renumber = subparsers.add_parser("renumber", help="首轮对外汇报前或用户明确要求定稿/重排时重排全部用例 ID")
-    renumber.add_argument("--baseline", required=True)
-    renumber.add_argument("--id-prefix")
+    renumber.add_argument("--baseline", required=True, help="待重排并原地写回的临时 IR JSON 路径")
+    renumber.add_argument(
+        "--id-prefix",
+        help="统一重排使用的需求简写前缀；不传时按各自已有前缀独立计数",
+    )
 
     inspect = subparsers.add_parser(
         "inspect", help="只读打印产物摘要（Markdown / XMind / Baseline IR，可选 Excel）"
     )
-    inspect.add_argument("--markdown")
-    inspect.add_argument("--excel")
-    inspect.add_argument("--xmind")
-    inspect.add_argument("--baseline")
-    inspect.add_argument("--sheet-name", default="测试用例")
+    inspect.add_argument("--markdown", help="Markdown 用例文件路径")
+    inspect.add_argument("--excel", help="Excel (.xlsx) 用例文件路径")
+    inspect.add_argument("--xmind", help="XMind (.xmind) 用例文件路径")
+    inspect.add_argument("--baseline", help="合并 IR JSON 文件路径")
+    inspect.add_argument(
+        "--sheet-name",
+        default="测试用例",
+        help="Excel/XMind 主工作表或主画布名称（默认“测试用例”）",
+    )
     inspect.add_argument("--ids", help="逗号分隔的用例 ID，打印明细")
     inspect.add_argument("--trace-ids", help="逗号分隔的追溯 ID，打印条目明细")
     inspect.add_argument(

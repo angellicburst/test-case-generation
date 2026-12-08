@@ -89,7 +89,9 @@ def validate_bundle(
             xmind_ir, xmind_errors = validate_xmind_file_with_ir(xmind_path, sheet_name=sheet_name)
             errors.extend(xmind_errors)
     if markdown_path is not None:
-        markdown_ir, markdown_errors, _ = parse_markdown_to_ir(markdown_path)
+        markdown_ir, markdown_errors, _ = parse_markdown_to_ir(
+            markdown_path, require_non_empty_cases=True
+        )
         if coverage_only:
             errors.extend(markdown_errors)
             if markdown_ir and not markdown_errors:

@@ -27,7 +27,6 @@ from case_baseline import (  # noqa: E402
     PENDING_HEADERS,
     assign_missing_ids,
     canonical_tree_order,
-    collect_structure_warnings,
     inspect_artifacts,
     merge_artifacts_to_ir,
     normalize_baseline,
@@ -37,6 +36,7 @@ from case_baseline import (  # noqa: E402
     renumber_cases,
     validate_baseline,
 )
+import audit_office_inputs  # noqa: E402
 from create_excel_cases import build_workbook_from_ir, save_workbook_atomic  # noqa: E402
 from render_cases import build_render_ir, main as render_cases_main  # noqa: E402
 from render_markdown_cases import main as render_markdown_main  # noqa: E402
@@ -368,6 +368,49 @@ class MarkdownV2Tests(unittest.TestCase):
     def test_required_fields_must_exist(self):
         text = V2_MARKDOWN.replace("    - 测试步骤\n\n      - 提交注册。\n\n", "")
         self._assert_error(text, "缺少必填字段“测试步骤”")
+        missing_pre = V2_MARKDOWN.replace(
+            "    - 前置操作\n\n      - 用户未注册。\n\n", ""
+        )
+        self._assert_error(missing_pre, "缺少必填字段“前置操作”")
+        dup_expected = V2_MARKDOWN.replace(
+            "    - 预期结果\n\n      - 注册成功。",
+            "    - 预期结果\n\n      - 注册成功。\n\n    - 预期结果\n\n      - 跳转首页。",
+        )
+        self._assert_error(dup_expected, "字段“预期结果”重复出现")
+
+    def test_validate_markdown_rejects_empty_case_document(self):
+        doc_with_table = (
+            "# 测试用例 - 2026-11-24 - [注册]\n\n"
+            "> 用例数量: 用例 0 条\n\n"
+            "## 需求追溯\n\n"
+            "### 需求追溯表\n\n"
+            "| 追溯 ID | 来源 | 定位 | 规则 | 关联用例 |\n"
+            "| :--- | :--- | :--- | :--- | :--- |\n"
+            "| TRACE-REG-001 | 注册需求.md | 2.1 | 规则 | TC-ZC-001 |\n"
+        )
+        doc_empty_table = (
+            "# 测试用例 - 2026-11-24 - [注册]\n\n"
+            "> 用例数量: 用例 0 条\n\n"
+            "## 需求追溯\n\n"
+            "### 需求追溯表\n\n"
+            "| 追溯 ID | 来源 | 定位 | 规则 | 关联用例 |\n"
+            "| :--- | :--- | :--- | :--- | :--- |\n"
+        )
+        for label, doc in (("non_empty_table", doc_with_table), ("empty_table", doc_empty_table)):
+            with self.subTest(case=label):
+                errors, _warnings = validate_markdown_lists.validate_with_warnings(doc)
+                self.assertTrue(
+                    any("文档未包含任何有效用例任务项" in error for error in errors),
+                    errors,
+                )
+                with tempfile.TemporaryDirectory() as directory:
+                    path = Path(directory) / "empty.md"
+                    path.write_text(doc, encoding="utf-8")
+                    stderr = io.StringIO()
+                    with redirect_stderr(stderr), redirect_stdout(io.StringIO()):
+                        code = validate_markdown_main([str(path)])
+                    self.assertEqual(code, 1)
+                    self.assertIn("文档未包含任何有效用例任务项", stderr.getvalue())
 
     def test_reference_line_is_required_and_indented(self):
         self._assert_error(
@@ -576,39 +619,28 @@ class MarkdownV2Tests(unittest.TestCase):
         )
 
     def test_baseline_comparison_settles_draft_but_rejects_explicit_bad_links(self):
-        for as_dict in (False, True):
-            with self.subTest(traceability_dict=as_dict):
-                ir = valid_ir()
-                ir["traceability"].append(
-                    {
-                        "id": "TRACE-REG-002",
-                        "source": "注册需求.md",
-                        "location": "1.2 密码",
-                        "rule": "密码不能为空",
-                        "status": "待覆盖",
-                    }
-                )
-                ir["cases"][0]["traceability_refs"].append("TRACE-REG-002")
-                if as_dict:
-                    ir["traceability"] = {
-                        entry["id"]: entry for entry in ir["traceability"]
-                    }
+        ir = valid_ir()
+        ir["traceability"].append(
+            {
+                "id": "TRACE-REG-002",
+                "source": "注册需求.md",
+                "location": "1.2 密码",
+                "rule": "密码不能为空",
+                "status": "待覆盖",
+            }
+        )
+        ir["cases"][0]["traceability_refs"].append("TRACE-REG-002")
 
-                _prepared, errors = case_baseline.prepare_baseline_for_comparison(ir)
-                self.assertEqual(errors, [])
+        _prepared, errors = case_baseline.prepare_baseline_for_comparison(ir)
+        self.assertEqual(errors, [])
 
-                ir = deepcopy(ir)
-                covered = (
-                    ir["traceability"]["TRACE-REG-001"]
-                    if as_dict
-                    else ir["traceability"][0]
-                )
-                covered["case_ids"] = ["TC-WRONG-999"]
-                _prepared, errors = case_baseline.prepare_baseline_for_comparison(ir)
-                self.assertTrue(
-                    any("关联用例与正文引用不一致" in error for error in errors),
-                    errors,
-                )
+        ir = deepcopy(ir)
+        ir["traceability"][0]["case_ids"] = ["TC-WRONG-999"]
+        _prepared, errors = case_baseline.prepare_baseline_for_comparison(ir)
+        self.assertTrue(
+            any("关联用例与正文引用不一致" in error for error in errors),
+            errors,
+        )
 
     def test_baseline_comparison_normalizes_final_case_order(self):
         ir = interleaved_ir()
@@ -623,16 +655,12 @@ class MarkdownV2Tests(unittest.TestCase):
         )
 
     def test_baseline_cli_comparison_accepts_rendered_final_and_draft_ir(self):
-        for shape in ("final", "draft-list", "draft-dict"):
+        for shape in ("final", "draft-list"):
             with self.subTest(shape=shape), tempfile.TemporaryDirectory() as directory:
                 directory_path = Path(directory)
                 ir = interleaved_ir()
                 if shape != "final":
                     ir["traceability"][0].pop("case_ids")
-                if shape == "draft-dict":
-                    ir["traceability"] = {
-                        entry["id"]: entry for entry in ir["traceability"]
-                    }
                 if shape == "final":
                     ir["traceability"][0].update(
                         {
@@ -662,44 +690,36 @@ class MarkdownV2Tests(unittest.TestCase):
                 self.assertEqual(bundle_code, 0)
 
     def test_baseline_cli_comparison_rejects_tampering_case_count_and_null(self):
-        for as_dict in (False, True):
-            with self.subTest(traceability_dict=as_dict), tempfile.TemporaryDirectory() as directory:
-                directory_path = Path(directory)
-                markdown = directory_path / "cases.md"
-                markdown.write_text(V2_MARKDOWN, encoding="utf-8")
-                ir = valid_ir()
-                ir["traceability"].append(
-                    {
-                        "id": "TRACE-REG-002",
-                        "source": "注册需求.md",
-                        "location": "1.2 密码",
-                        "rule": "密码不能为空",
-                        "status": "待覆盖",
-                    }
+        with tempfile.TemporaryDirectory() as directory:
+            directory_path = Path(directory)
+            markdown = directory_path / "cases.md"
+            markdown.write_text(V2_MARKDOWN, encoding="utf-8")
+            ir = valid_ir()
+            ir["traceability"].append(
+                {
+                    "id": "TRACE-REG-002",
+                    "source": "注册需求.md",
+                    "location": "1.2 密码",
+                    "rule": "密码不能为空",
+                    "status": "待覆盖",
+                }
+            )
+            ir["cases"][0]["traceability_refs"].append("TRACE-REG-002")
+            ir["traceability"][0]["case_ids"] = ["TC-WRONG-999"]
+            baseline = directory_path / "baseline.json"
+            baseline.write_text(json.dumps(ir, ensure_ascii=False), encoding="utf-8")
+            with redirect_stderr(io.StringIO()) as markdown_stderr:
+                markdown_code = validate_markdown_main(
+                    [str(markdown), "--baseline", str(baseline)]
                 )
-                ir["cases"][0]["traceability_refs"].append("TRACE-REG-002")
-                if as_dict:
-                    ir["traceability"] = {entry["id"]: entry for entry in ir["traceability"]}
-                covered = (
-                    ir["traceability"]["TRACE-REG-001"]
-                    if as_dict
-                    else ir["traceability"][0]
+            with redirect_stderr(io.StringIO()) as bundle_stderr:
+                bundle_code = validate_bundle_main(
+                    ["--markdown", str(markdown), "--baseline", str(baseline)]
                 )
-                covered["case_ids"] = ["TC-WRONG-999"]
-                baseline = directory_path / "baseline.json"
-                baseline.write_text(json.dumps(ir, ensure_ascii=False), encoding="utf-8")
-                with redirect_stderr(io.StringIO()) as markdown_stderr:
-                    markdown_code = validate_markdown_main(
-                        [str(markdown), "--baseline", str(baseline)]
-                    )
-                with redirect_stderr(io.StringIO()) as bundle_stderr:
-                    bundle_code = validate_bundle_main(
-                        ["--markdown", str(markdown), "--baseline", str(baseline)]
-                    )
-                self.assertEqual(markdown_code, 1)
-                self.assertEqual(bundle_code, 1)
-                self.assertIn("关联用例与正文引用不一致", markdown_stderr.getvalue())
-                self.assertIn("关联用例与正文引用不一致", bundle_stderr.getvalue())
+            self.assertEqual(markdown_code, 1)
+            self.assertEqual(bundle_code, 1)
+            self.assertIn("关联用例与正文引用不一致", markdown_stderr.getvalue())
+            self.assertIn("关联用例与正文引用不一致", bundle_stderr.getvalue())
 
         with tempfile.TemporaryDirectory() as directory:
             directory_path = Path(directory)
@@ -996,7 +1016,7 @@ class MarkdownV2Tests(unittest.TestCase):
             self.assertEqual(code, 1)
             self.assertIn("无分组用例必须排在具名子模块之后", stderr.getvalue())
 
-    def test_cli_prints_structure_warnings_and_still_passes(self):
+    def test_cli_blocks_same_name_group_and_placeholder_items(self):
         tree = (
             "- [ ] 注册模块\n\n"
             + "  - [ ] 注册模块\n\n"
@@ -1009,10 +1029,9 @@ class MarkdownV2Tests(unittest.TestCase):
             )
         )
         text = self._table_doc(1, tree, [("TRACE-REG-001", "TC-ZC-001")])
-        errors, warnings = validate_markdown_lists.validate_with_warnings(text)
-        self.assertEqual(errors, [])
-        self.assertTrue(any("同名分组" in warning for warning in warnings), warnings)
-        self.assertTrue(any("占位词" in warning for warning in warnings), warnings)
+        errors, _warnings = validate_markdown_lists.validate_with_warnings(text)
+        self.assertTrue(any("group 不得与 module" in error for error in errors), errors)
+        self.assertTrue(any("占位词" in error and "[]" in error for error in errors), errors)
 
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "cases.md"
@@ -1021,11 +1040,9 @@ class MarkdownV2Tests(unittest.TestCase):
             stderr = io.StringIO()
             with redirect_stderr(stderr), redirect_stdout(stdout):
                 code = validate_markdown_main(["--path", str(path)])
-            self.assertEqual(code, 0)
-            self.assertIn("提示：", stderr.getvalue())
-            self.assertIn("同名分组", stderr.getvalue())
+            self.assertEqual(code, 1)
+            self.assertIn("group 不得与 module", stderr.getvalue())
             self.assertIn("占位词", stderr.getvalue())
-            self.assertIn("Markdown 校验通过", stdout.getvalue())
 
             with redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()):
                 with self.assertRaises(SystemExit) as context:
@@ -1061,7 +1078,7 @@ class TraceabilityAndBaselineTests(unittest.TestCase):
         self.assertEqual(matrix["TRACE-A"]["case_ids"], ["TC-AA-001"])
         self.assertNotIn("rule", matrix["TRACE-B"])
 
-    def test_validate_entries_rejects_legacy_case_titles(self):
+    def test_validate_entries_rejects_unsupported_case_titles(self):
         entry = {**deepcopy(self.COVERED), "case_titles": ["提交合法注册"]}
         _, errors = validate_traceability_entries([entry])
         self.assertTrue(any("case_titles" in error for error in errors), errors)
@@ -1158,7 +1175,7 @@ class TraceabilityAndBaselineTests(unittest.TestCase):
         self.assertEqual(result["TRACE-A"]["case_ids"], ["TC-AA-001", "TC-AA-002"])
         self.assertEqual(traceability[0]["status"], "待覆盖")
 
-    def test_sync_accepts_matrix_dict_input(self):
+    def test_sync_rejects_matrix_dict_input(self):
         matrix = {
             "TRACE-A": {
                 "source": "需求.md",
@@ -1168,10 +1185,9 @@ class TraceabilityAndBaselineTests(unittest.TestCase):
             }
         }
         cases = [{"id": "TC-AA-001", "traceability_refs": ["TRACE-A"]}]
-        result, errors, warnings = sync_traceability_from_cases(matrix, cases)
-        self.assertEqual(errors, [])
-        self.assertEqual(warnings, [])
-        self.assertEqual(result["TRACE-A"]["status"], "已覆盖")
+        result, errors, _warnings = sync_traceability_from_cases(matrix, cases)
+        self.assertEqual(result, {})
+        self.assertEqual(errors, ["追溯条目必须为数组。"])
 
     def test_sync_strips_status_whitespace_before_settling(self):
         pending = {**deepcopy(self.PENDING), "status": " 待确认 "}
@@ -2805,7 +2821,7 @@ class CaseBaselineTests(unittest.TestCase):
         )
         self.assertTrue(any("合并" in warning for warning in warnings), warnings)
 
-    def test_markdown_parser_rejects_legacy_fields_and_pollution(self):
+    def test_markdown_parser_rejects_unsupported_fields_and_pollution(self):
         base = render_markdown(normalize_baseline(valid_ir()))
         cases = (
             (base.replace("- 测试数据", "- 备注"), "不支持字段"),
@@ -4038,7 +4054,6 @@ class DraftCheckCliTests(unittest.TestCase):
 
     def test_draft_passes_omitted_case_ids_and_reads_only(self):
         ir = self._draft_ir()
-        ir["cases"][0]["group"] = ir["cases"][0]["module"]
         with tempfile.TemporaryDirectory() as directory:
             baseline = self._write(Path(directory), ir)
             digest = hashlib.sha256(baseline.read_bytes()).hexdigest()
@@ -4051,8 +4066,20 @@ class DraftCheckCliTests(unittest.TestCase):
             self.assertEqual(code, 0)
             self.assertIn("校验通过（起草态预检）：共 1 条用例，已覆盖追溯 1 条，待确认 0 条。", stdout.getvalue())
             self.assertNotIn("模拟补号", stdout.getvalue())
-            self.assertIn("提示：模块“注册模块”下存在同名分组“注册模块”", stderr.getvalue())
             self.assertEqual(hashlib.sha256(baseline.read_bytes()).hexdigest(), digest)
+
+    def test_draft_blocks_same_name_group(self):
+        ir = self._draft_ir()
+        ir["cases"][0]["group"] = ir["cases"][0]["module"]
+        with tempfile.TemporaryDirectory() as directory:
+            baseline = self._write(Path(directory), ir)
+            stderr = io.StringIO()
+            with redirect_stderr(stderr):
+                code = case_baseline.main(
+                    ["check", "--baseline", str(baseline), "--draft"]
+                )
+            self.assertEqual(code, 1)
+            self.assertIn("group 不得与 module", stderr.getvalue())
 
     def test_default_check_still_blocks_draft_ir(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -4131,8 +4158,8 @@ class DraftCheckCliTests(unittest.TestCase):
             self.assertEqual(context.exception.code, 2)
 
 
-class StructureWarningTests(unittest.TestCase):
-    """Scenario 8: module/group structure guards and non-blocking warnings."""
+class StructureGuardTests(unittest.TestCase):
+    """Scenario 8: module/group structure and placeholder-item blocking guards."""
 
     def test_validate_rejects_case_type_as_module(self):
         for module in ("回归测试", "功能测试"):
@@ -4154,83 +4181,84 @@ class StructureWarningTests(unittest.TestCase):
         ir["cases"][0]["polarity"] = ""
         self.assertEqual(validate_baseline(ir, require_tree_fields=False), [])
 
-    def test_collect_structure_warnings_dedupes_and_tolerates_bad_items(self):
-        cases = [
-            {"module": "模块甲", "group": "模块甲"},
-            {"module": "模块甲", "group": "模块甲"},
-            {"module": "模块甲", "group": "分组一"},
-            {"module": "模块乙", "group": "模块乙"},
-            "not-a-dict",
-            None,
-            {"module": None, "group": None},
-        ]
-        warnings = collect_structure_warnings(cases)
-        self.assertEqual(len(warnings), 2)
-        self.assertIn("模块“模块甲”下存在同名分组“模块甲”", warnings[0])
-        self.assertIn("模块“模块乙”下存在同名分组“模块乙”", warnings[1])
-        self.assertEqual(collect_structure_warnings("not-a-list"), [])
+    def test_validate_baseline_blocks_same_name_group_and_tolerates_bad_items(self):
+        ir = valid_ir()
+        ir["cases"][0]["group"] = ir["cases"][0]["module"]
+        errors = validate_baseline(ir)
+        self.assertTrue(any("group 不得与 module" in error for error in errors), errors)
+        bad_payload = {
+            **valid_ir(),
+            "cases": ["not-a-dict", None, {"module": None, "group": None}],
+        }
+        bad_errors = validate_baseline(bad_payload)
+        self.assertTrue(len(bad_errors) >= 1)
 
-    def test_prepare_render_ir_warns_without_blocking(self):
+    def test_prepare_render_ir_blocks_same_name_group(self):
         ir = valid_ir()
         ir["cases"][0]["group"] = "注册模块"
-        settled, errors, warnings = prepare_render_ir(ir)
-        self.assertEqual(errors, [])
-        self.assertEqual(len(settled["cases"]), 1)
-        self.assertTrue(any("同名分组" in warning for warning in warnings), warnings)
+        settled, errors, _warnings = prepare_render_ir(ir)
+        self.assertEqual(settled, {})
+        self.assertTrue(any("group 不得与 module" in error for error in errors), errors)
 
-    def test_prepare_sync_ir_warns_without_blocking(self):
+    def test_prepare_sync_ir_blocks_same_name_group(self):
         ir = valid_ir()
         ir["cases"][0]["group"] = "注册模块"
-        settled, errors, _ = prepare_render_ir(ir)
-        self.assertEqual(errors, [])
         with tempfile.TemporaryDirectory() as directory:
             markdown = Path(directory) / "cases.md"
-            markdown.write_text(render_markdown(settled), encoding="utf-8")
-            _, sync_errors, warnings, _mapping = prepare_sync_ir(markdown)
-        self.assertEqual(sync_errors, [])
-        self.assertTrue(any("同名分组" in warning for warning in warnings), warnings)
-
-    def test_placeholder_only_arrays_warn_without_blocking(self):
-        cases = [
-            {"id": "TC-ZC-001", "module": "甲", "post_operations": ["无"]},
-            {"id": "TC-ZC-002", "module": "甲", "post_operations": [" 暂无 "]},
-            {"id": "TC-ZC-003", "module": "甲", "test_data": ["N/A"]},
-            {"id": "TC-ZC-004", "module": "甲", "test_data": ["@SUM(1)"]},
-            {"id": "TC-ZC-005", "module": "甲", "test_data": ["无", "另一个值"]},
-            {"id": "", "module": "甲", "post_operations": ["None"]},
-        ]
-        warnings = collect_structure_warnings(cases)
-        self.assertEqual(len(warnings), 2, warnings)
-        self.assertIn(
-            "以下用例的 post_operations 仅填“无”类占位词（共 3 条：TC-ZC-001、TC-ZC-002、(第 6 条)）",
-            warnings[0],
-        )
-        self.assertIn("test_data 仅填“无”类占位词（共 1 条：TC-ZC-003）", warnings[1])
-
-    def test_placeholder_warning_surfaces_from_prepare_render_ir(self):
-        ir = valid_ir()
-        ir["cases"][0]["post_operations"] = ["无"]
-        settled, errors, warnings = prepare_render_ir(ir)
-        self.assertEqual(errors, [])
-        self.assertEqual(len(settled["cases"]), 1)
+            markdown.write_text(render_markdown(normalize_baseline(ir)), encoding="utf-8")
+            synced, sync_errors, _warnings, _mapping = prepare_sync_ir(markdown)
+        self.assertEqual(synced, {})
         self.assertTrue(
-            any("post_operations" in warning and "[]" in warning for warning in warnings),
-            warnings,
+            any("group 不得与 module" in error for error in sync_errors), sync_errors
         )
 
-    def test_placeholder_warning_surfaces_from_prepare_sync_ir(self):
+    def test_placeholder_only_arrays_are_rejected_while_semantic_values_pass(self):
+        for field, word in (
+            ("post_operations", "无"),
+            ("post_operations", " 暂无 "),
+            ("post_operations", "None"),
+            ("test_data", "N/A"),
+        ):
+            with self.subTest(field=field, word=word):
+                ir = valid_ir()
+                ir["cases"][0][field] = [word]
+                errors = validate_baseline(ir)
+                self.assertTrue(
+                    any(field in error and "占位词" in error and "[]" in error for error in errors),
+                    errors,
+                )
+
+        for field, value in (
+            ("test_data", ["@SUM(1)"]),
+            ("test_data", ["无", "另一个值"]),
+            ("test_data", ["类型：无"]),
+        ):
+            with self.subTest(allowed_field=field, value=value):
+                ir = valid_ir()
+                ir["cases"][0][field] = value
+                self.assertEqual(validate_baseline(ir), [])
+
+    def test_placeholder_error_surfaces_from_prepare_render_ir(self):
         ir = valid_ir()
         ir["cases"][0]["post_operations"] = ["无"]
-        settled, errors, _ = prepare_render_ir(ir)
-        self.assertEqual(errors, [])
+        settled, errors, _warnings = prepare_render_ir(ir)
+        self.assertEqual(settled, {})
+        self.assertTrue(
+            any("post_operations" in error and "[]" in error for error in errors),
+            errors,
+        )
+
+    def test_placeholder_error_surfaces_from_prepare_sync_ir(self):
+        ir = valid_ir()
+        ir["cases"][0]["post_operations"] = ["无"]
         with tempfile.TemporaryDirectory() as directory:
             markdown = Path(directory) / "cases.md"
-            markdown.write_text(render_markdown(settled), encoding="utf-8")
-            _, sync_errors, warnings, _mapping = prepare_sync_ir(markdown)
-        self.assertEqual(sync_errors, [])
+            markdown.write_text(render_markdown(normalize_baseline(ir)), encoding="utf-8")
+            synced, sync_errors, _warnings, _mapping = prepare_sync_ir(markdown)
+        self.assertEqual(synced, {})
         self.assertTrue(
-            any("post_operations" in warning and "[]" in warning for warning in warnings),
-            warnings,
+            any("post_operations" in error and "[]" in error for error in sync_errors),
+            sync_errors,
         )
 
 
@@ -5900,10 +5928,10 @@ class OpenpyxlBlockedInspectTests(unittest.TestCase):
             self.assertIn("openpyxl", result.stderr)
 
 
-class DeadFunctionCleanupTests(unittest.TestCase):
-    """Old-format support stays removed, and old input is rejected explicitly."""
+class StrictSchemaRejectionTests(unittest.TestCase):
+    """Unsupported workbook headers and case field aliases are rejected explicitly."""
 
-    LEGACY_HEADERS = (
+    UNSUPPORTED_HEADERS = (
         "需求/追踪 ID",
         "用例 ID",
         "用例标题",
@@ -5917,40 +5945,15 @@ class DeadFunctionCleanupTests(unittest.TestCase):
         "备注",
     )
 
-    def test_legacy_helpers_are_gone(self):
-        import traceability_matrix
-
-        for name in (
-            "load_traceability_matrix",
-            "traceability_text",
-            "LEGACY_TRACEABILITY_PATTERN",
-            "TRACEABILITY_PATTERN",
-            "REQUIRED_FIELDS",
-            "configure_utf8_stderr",
-            "entries_for_case_id",
-            "entries_for_case_title",
-            "final_matrix_errors",
-        ):
-            with self.subTest(module="traceability_matrix", name=name):
-                self.assertFalse(hasattr(traceability_matrix, name))
-        for name in (
-            "V1_HEADERS",
-            "_parse_v1_case_sheet",
-            "_legacy_entries",
-            "_module_from_title",
-        ):
-            with self.subTest(module="case_baseline", name=name):
-                self.assertFalse(hasattr(case_baseline, name))
-
-    def test_legacy_workbook_headers_are_rejected(self):
+    def test_unsupported_workbook_headers_are_rejected(self):
         workbook = Workbook()
         sheet = workbook.active
         sheet.title = "测试用例"
         sheet["A1"] = "测试用例 - 未指定日期 - [注册]"
-        for index, header in enumerate(self.LEGACY_HEADERS, start=1):
+        for index, header in enumerate(self.UNSUPPORTED_HEADERS, start=1):
             sheet.cell(row=2, column=index, value=header)
         with tempfile.TemporaryDirectory() as directory:
-            target = Path(directory) / "legacy.xlsx"
+            target = Path(directory) / "unsupported_headers.xlsx"
             workbook.save(target)
             _, errors, _ = parse_excel_to_ir(target)
         self.assertTrue(any("无法识别的工作表表头" in error for error in errors), errors)
@@ -5965,11 +5968,6 @@ class DeadFunctionCleanupTests(unittest.TestCase):
                     any(field in error and "不支持字段" in error for error in errors),
                     errors,
                 )
-
-    def test_generated_note_alias_is_ignored(self):
-        workbook = Workbook()
-        create_excel_cases.build_info_sheet(workbook, {"generated_note": "旧备注"})
-        self.assertFalse(workbook["生成说明"]["B6"].value)
 
 
 class TitleConsistencyTests(unittest.TestCase):
@@ -6365,7 +6363,7 @@ class StageThreeCliWriteBackTests(unittest.TestCase):
             raw["cases"][1].update(id="TC-NE-007", module="模块乙", group="第一组")
             third = deepcopy(raw["cases"][0])
             third.update(
-                id="TC-LE-001", module="模块甲", group="第一组", title="额外旧格式用例"
+                id="TC-LE-001", module="模块甲", group="第一组", title="额外同组用例"
             )
             raw["cases"].append(third)
             raw["meta"].pop("title")
@@ -6414,7 +6412,7 @@ class StageThreeCliWriteBackTests(unittest.TestCase):
             self.assertNotIn("title", saved["meta"])
             self.assertNotIn("case_ids", saved["traceability"][0])
 
-    def test_renumber_normalizes_case_ids_in_traceability_dict_values(self):
+    def test_renumber_normalizes_case_ids_in_traceability_list(self):
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / "ir.json"
             raw = valid_ir_two_cases()
@@ -6427,18 +6425,39 @@ class StageThreeCliWriteBackTests(unittest.TestCase):
                 "status": "待确认",
                 "case_ids": [" TC-OL-008 "],
             }
-            raw["traceability"] = {covered["id"]: covered, pending["id"]: pending}
+            raw["traceability"] = [covered, pending]
             self._write_raw(path, raw)
 
             self.assertEqual(case_baseline.main(["renumber", "--baseline", str(path)]), 0)
             saved = json.loads(path.read_text(encoding="utf-8"))
             self.assertEqual(
-                saved["traceability"]["TRACE-REG-001"]["case_ids"],
+                saved["traceability"][0]["case_ids"],
                 ["TC-OL-001", "TC-NE-001"],
             )
             self.assertEqual(
-                saved["traceability"]["TRACE-Q01"]["case_ids"], [" TC-OL-008 "]
+                saved["traceability"][1]["case_ids"], [" TC-OL-008 "]
             )
+
+    def test_dict_traceability_is_rejected_everywhere(self):
+        ir = valid_ir()
+        ir["traceability"] = {entry["id"]: entry for entry in ir["traceability"]}
+        errors = validate_baseline(ir)
+        self.assertTrue(any("数组" in error for error in errors), errors)
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "ir.json"
+            self._write_raw(path, ir)
+            with redirect_stderr(io.StringIO()) as err:
+                code_check = case_baseline.main(["check", "--baseline", str(path)])
+            self.assertEqual(code_check, 1)
+            self.assertIn("追溯条目必须为数组", err.getvalue())
+            with redirect_stderr(io.StringIO()) as err_assign:
+                code_assign = case_baseline.main(["assign-ids", "--baseline", str(path)])
+            self.assertEqual(code_assign, 1)
+            self.assertIn("traceability 必须是数组", err_assign.getvalue())
+            with redirect_stderr(io.StringIO()) as err2:
+                code_renum = case_baseline.main(["renumber", "--baseline", str(path)])
+            self.assertEqual(code_renum, 1)
+            self.assertIn("数组", err2.getvalue())
 
 
 class TreeHierarchyV3Tests(unittest.TestCase):
@@ -8070,7 +8089,7 @@ class XMindStageThreeCoverageTests(unittest.TestCase):
                 "labels 长度必须为 4",
             ),
             (
-                "labels 3 项旧格式",
+                "labels 缺失 1 项",
                 lambda content: case_topic(content).__setitem__(
                     "labels",
                     [
@@ -9204,6 +9223,342 @@ class Phase3MergeAndCliTests(unittest.TestCase):
             self.assertEqual(
                 case_baseline.main(["check", "--baseline", str(exported)]), 0
             )
+
+
+class OfficeInputAuditTests(unittest.TestCase):
+    @staticmethod
+    def _build_docx(
+        path: Path,
+        *,
+        include_extended: bool = True,
+        include_notes: bool = True,
+        include_media: bool = True,
+        extra_comment_count: int = 0,
+    ) -> None:
+        doc_xml = (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+            "<w:body>"
+            "<w:p>"
+            '<w:commentRangeStart w:id="1"/>'
+            "<w:r><w:t>第一章 登录与安全需求正文第一段用于验证六十字符上下文锚点定位是否准确无误，这里追加足够长的描述文本以确保总长度超过六十个字符并被精确截取。</w:t></w:r>"
+            '<w:commentRangeEnd w:id="1"/>'
+            "</w:p>"
+            "<w:tbl>"
+            "<w:tr><w:tc><w:p><w:r><w:t>字段名</w:t></w:r></w:p></w:tc>"
+            "<w:tc><w:p><w:r><w:t>约束说明</w:t></w:r></w:p></w:tc></w:tr>"
+            "<w:tr><w:tc><w:p><w:r><w:t>mobile</w:t></w:r></w:p></w:tc>"
+            "<w:tc><w:p><w:r><w:t>11位数字</w:t></w:r></w:p></w:tc></w:tr>"
+            "</w:tbl>"
+            "</w:body></w:document>"
+        )
+        comment_nodes = [
+            '<w:comment w:id="1" w:author="产品经理" w:date="2026-12-08T10:00:00Z">'
+            '<w:p w14:paraId="PARA0001"><w:r><w:t>手机号须支持国际区号前校验</w:t></w:r></w:p>'
+            "</w:comment>"
+        ]
+        for idx in range(2, 2 + extra_comment_count):
+            comment_nodes.append(
+                f'<w:comment w:id="{idx}" w:author="审阅人" w:date="2026-12-08T10:00:00Z">'
+                f'<w:p><w:r><w:t>批量批注内容第{idx}条：{("中文字段说明" * 12)}</w:t></w:r></w:p>'
+                "</w:comment>"
+            )
+        comments_xml = (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<w:comments xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" '
+            'xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml">'
+            + "".join(comment_nodes)
+            + "</w:comments>"
+        )
+        with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("word/document.xml", doc_xml)
+            zf.writestr("word/comments.xml", comments_xml)
+            if include_extended:
+                zf.writestr(
+                    "word/commentsExtended.xml",
+                    '<?xml version="1.0" encoding="UTF-8"?>'
+                    '<w15:commentsEx xmlns:w15="http://schemas.microsoft.com/office/word/2012/wordml">'
+                    '<w15:commentEx w15:paraId="PARA0001" w15:done="0"/>'
+                    "</w15:commentsEx>",
+                )
+            if include_notes:
+                zf.writestr(
+                    "word/footnotes.xml",
+                    '<?xml version="1.0" encoding="UTF-8"?>'
+                    '<w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+                    '<w:footnote w:type="separator" w:id="-1"><w:p><w:r><w:t>---</w:t></w:r></w:p></w:footnote>'
+                    '<w:footnote w:id="1"><w:p><w:r><w:t>脚注：历史数据迁移另见附录A</w:t></w:r></w:p></w:footnote>'
+                    "</w:footnotes>",
+                )
+                zf.writestr(
+                    "word/endnotes.xml",
+                    '<?xml version="1.0" encoding="UTF-8"?>'
+                    '<w:endnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+                    '<w:endnote w:id="1"><w:p><w:r><w:t>尾注：外部接口超时默认 5 秒</w:t></w:r></w:p></w:endnote>'
+                    "</w:endnotes>",
+                )
+            if include_media:
+                zf.writestr("word/media/image1.png", b"\x89PNG\r\n\x1a\n" + b"0" * 32)
+
+    @staticmethod
+    def _build_xlsx(path: Path) -> None:
+        wb_xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+            'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+            "<sheets>"
+            '<sheet name="总览表" sheetId="1" r:id="rId1"/>'
+            '<sheet name="核心规则表" sheetId="2" r:id="rId2"/>'
+            "</sheets></workbook>"
+        )
+        wb_rels = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/>'
+            '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>'
+            "</Relationships>"
+        )
+        sheet1_rels = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments" Target="../comments2.xml"/>'
+            '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/threadedComment" Target="../threadedComments/threadedComment1.xml"/>'
+            "</Relationships>"
+        )
+        comments2 = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<comments xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+            "<authors><author>业务方</author></authors>"
+            '<commentList><comment ref="C5" authorId="0"><text><r><t>传统批注：上限按元取整</t></r></text></comment></commentList>'
+            "</comments>"
+        )
+        persons = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<personList xmlns="http://schemas.microsoft.com/office/spreadsheetml/2018/threadedcomments">'
+            '<person displayName="架构师" id="{P-1}"/>'
+            "</personList>"
+        )
+        threaded1 = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<ThreadedComments xmlns="http://schemas.microsoft.com/office/spreadsheetml/2018/threadedcomments">'
+            '<threadedComment ref="D8" dT="2026-12-08T10:00:00" personId="{P-1}" id="{TC-1}" done="1">'
+            "<text>串式批注：需补幂等字段</text></threadedComment></ThreadedComments>"
+        )
+        with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("xl/workbook.xml", wb_xml)
+            zf.writestr("xl/_rels/workbook.xml.rels", wb_rels)
+            zf.writestr("xl/worksheets/sheet1.xml", "<worksheet/>")
+            zf.writestr("xl/worksheets/sheet2.xml", "<worksheet/>")
+            zf.writestr("xl/worksheets/_rels/sheet1.xml.rels", sheet1_rels)
+            zf.writestr("xl/comments2.xml", comments2)
+            zf.writestr("xl/persons/person.xml", persons)
+            zf.writestr("xl/threadedComments/threadedComment1.xml", threaded1)
+            zf.writestr("xl/media/proto.png", b"\x89PNG\r\n\x1a\n" + b"1" * 16)
+
+    def test_docx_audit_extracts_implicit_layers_and_body_without_duplication(self):
+        with tempfile.TemporaryDirectory() as d:
+            docx = Path(d) / "spec.docx"
+            self._build_docx(docx)
+            stdout = io.StringIO()
+            with redirect_stdout(stdout), redirect_stderr(io.StringIO()):
+                code = audit_office_inputs.main([str(docx), "--json", "--body", "--offset", "0", "--limit", "500"])
+            self.assertEqual(code, 0)
+            data = json.loads(stdout.getvalue())[0]
+            self.assertEqual(data["stats"], {"paragraphs": 1, "tables": 1})
+            self.assertEqual(len(data["comments"]), 1)
+            self.assertFalse(data["comments"][0]["done"])
+            self.assertEqual(len(data["comments"][0]["anchor"]), 60)
+            self.assertEqual([f["text"] for f in data["footnotes"]], ["脚注：历史数据迁移另见附录A"])
+            self.assertEqual([e["text"] for e in data["endnotes"]], ["尾注：外部接口超时默认 5 秒"])
+            self.assertEqual(data["media"][0]["name"], "word/media/image1.png")
+            body_text = data["body_slice"]["text"]
+            self.assertEqual(body_text.count("mobile"), 1)
+            self.assertIn("字段名 | 约束说明", body_text)
+            self.assertIn("mobile | 11位数字", body_text)
+
+    def test_xlsx_audit_maps_sheets_via_rels_and_warns_on_body_flag(self):
+        with tempfile.TemporaryDirectory() as d:
+            xlsx = Path(d) / "rules.xlsx"
+            self._build_xlsx(xlsx)
+            stdout = io.StringIO()
+            with redirect_stdout(stdout), redirect_stderr(io.StringIO()):
+                code = audit_office_inputs.main([str(xlsx), "--json", "--body"])
+            self.assertEqual(code, 0)
+            data = json.loads(stdout.getvalue())[0]
+            self.assertEqual(data["sheets"], ["总览表", "核心规则表"])
+            by_kind = {c["kind"]: c for c in data["comments"]}
+            self.assertEqual(by_kind["legacy_comment"]["sheet"], "核心规则表")
+            self.assertEqual(by_kind["legacy_comment"]["ref"], "C5")
+            self.assertEqual(by_kind["threaded_comment"]["sheet"], "核心规则表")
+            self.assertEqual(by_kind["threaded_comment"]["author"], "架构师")
+            self.assertTrue(by_kind["threaded_comment"]["done"])
+            self.assertTrue(any("--body 仅适用于 .docx" in n for n in data["notices"]))
+
+    def test_audit_utf8_truncation_and_full_override(self):
+        with tempfile.TemporaryDirectory() as d:
+            docx = Path(d) / "large.docx"
+            self._build_docx(docx, include_extended=False, include_notes=False, include_media=False, extra_comment_count=60)
+            out_capped = io.StringIO()
+            with redirect_stdout(out_capped):
+                code = audit_office_inputs.main([str(docx), "--max-output-bytes", "600"])
+            self.assertEqual(code, 0)
+            self.assertIn("字节上限", out_capped.getvalue())
+            out_full = io.StringIO()
+            with redirect_stdout(out_full):
+                code_full = audit_office_inputs.main([str(docx), "--full"])
+            self.assertEqual(code_full, 0)
+            self.assertIn("#61", out_full.getvalue())
+
+    def test_audit_rejects_ole2_encrypted_corrupt_and_zip_bomb(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            ole2 = root / "legacy.docx"
+            ole2.write_bytes(audit_office_inputs.OLE2_MAGIC + b"\x00" * 32)
+            corrupt = root / "bad.docx"
+            corrupt.write_bytes(b"not-a-zip")
+            encrypted = root / "enc.xlsx"
+            with zipfile.ZipFile(encrypted, "w") as zf:
+                zf.writestr("EncryptionInfo", b"enc")
+                zf.writestr("EncryptedPackage", b"enc")
+            bomb = root / "bomb.docx"
+            with zipfile.ZipFile(bomb, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("word/document.xml", b"A" * (3 * 1024 * 1024))
+            for bad, needle in (
+                (ole2, "OLE2"),
+                (corrupt, "无法作为 OOXML ZIP 解析"),
+                (encrypted, "已加密"),
+                (bomb, "压缩比"),
+            ):
+                with self.subTest(bad=bad.name):
+                    stderr = io.StringIO()
+                    with redirect_stderr(stderr):
+                        code = audit_office_inputs.main([str(bad)])
+                    self.assertEqual(code, 1)
+                    self.assertIn(needle, stderr.getvalue())
+
+
+class CliHelpCompletenessTests(unittest.TestCase):
+    def test_all_script_cli_options_have_non_empty_help(self):
+        commands = [
+            ["scripts/render_cases.py", "--help"],
+            ["scripts/audit_office_inputs.py", "--help"],
+            ["scripts/sync_artifacts.py", "--help"],
+            ["scripts/validate_markdown_lists.py", "--help"],
+            ["scripts/validate_excel_cases.py", "--help"],
+            ["scripts/validate_xmind_cases.py", "--help"],
+            ["scripts/validate_traceability_bundle.py", "--help"],
+            ["scripts/create_excel_cases.py", "--help"],
+            ["scripts/render_markdown_cases.py", "--help"],
+            ["scripts/render_xmind_cases.py", "--help"],
+            ["scripts/case_baseline.py", "--help"],
+            ["scripts/case_baseline.py", "check", "--help"],
+            ["scripts/case_baseline.py", "export", "--help"],
+            ["scripts/case_baseline.py", "assign-ids", "--help"],
+            ["scripts/case_baseline.py", "renumber", "--help"],
+            ["scripts/case_baseline.py", "inspect", "--help"],
+            ["scripts/case_baseline.py", "cleanup", "--help"],
+        ]
+        for cmd in commands:
+            with self.subTest(cmd=" ".join(cmd)):
+                proc = subprocess.run(
+                    [sys.executable, *cmd],
+                    cwd=str(ROOT),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                lines = proc.stdout.splitlines()
+                in_options = False
+                for idx, line in enumerate(lines):
+                    if line.strip() == "options:":
+                        in_options = True
+                        continue
+                    if in_options and line.startswith("  --"):
+                        # Help text may be on the same line (>= 24 chars) or next indented line.
+                        has_inline = len(line.strip().split("  ", 1)) == 2 and bool(
+                            line.strip().split("  ", 1)[1].strip()
+                        )
+                        has_next = (
+                            idx + 1 < len(lines)
+                            and lines[idx + 1].startswith("                        ")
+                            and bool(lines[idx + 1].strip())
+                        )
+                        self.assertTrue(
+                            has_inline or has_next,
+                            f"{' '.join(cmd)} missing help for line: {line!r}",
+                        )
+
+
+class DocumentationIntegrityTests(unittest.TestCase):
+    @staticmethod
+    def _slugify_heading(text: str) -> str:
+        out = []
+        for ch in text.strip().lower():
+            if ch.isalnum() or ch in (" ", "-", "_"):
+                out.append("-" if ch == " " else ch)
+        return "".join(out)
+
+    def test_markdown_links_and_anchors_resolve(self):
+        docs = [
+            ROOT / "SKILL.md",
+            ROOT / "README.md",
+            *sorted((ROOT / "references").glob("*.md")),
+        ]
+        headings: dict[Path, set[str]] = {}
+        for doc in docs:
+            hs: set[str] = set()
+            in_fence = False
+            for line in doc.read_text(encoding="utf-8").splitlines():
+                if line.strip().startswith("```"):
+                    in_fence = not in_fence
+                    continue
+                if not in_fence:
+                    m = re.match(r"^#{1,6}\s+(.*)$", line)
+                    if m:
+                        hs.add(self._slugify_heading(m.group(1)))
+            headings[doc.resolve()] = hs
+
+        for doc in docs:
+            in_fence = False
+            for line_no, line in enumerate(doc.read_text(encoding="utf-8").splitlines(), 1):
+                if line.strip().startswith("```"):
+                    in_fence = not in_fence
+                    continue
+                if in_fence:
+                    continue
+                for m in re.finditer(r"\[[^\]]+\]\(([^)]+)\)", line):
+                    target_raw = m.group(1)
+                    if target_raw.startswith(("http://", "https://")):
+                        continue
+                    path_part, _, frag = target_raw.partition("#")
+                    target = (doc.parent / path_part).resolve() if path_part else doc.resolve()
+                    self.assertTrue(
+                        target.exists(),
+                        f"{doc.relative_to(ROOT)}:{line_no} broken file link: {target_raw}",
+                    )
+                    if frag:
+                        self.assertIn(
+                            frag,
+                            headings.get(target, set()),
+                            f"{doc.relative_to(ROOT)}:{line_no} broken anchor: {target_raw}",
+                        )
+
+    def test_skill_docs_contain_no_legacy_or_dangling_plan_refs(self):
+        forbidden = ("旧版", "旧格式", "content.xml", "XMind 8", "实施计划")
+        targets = [
+            ROOT / "SKILL.md",
+            *sorted((ROOT / "references").glob("*.md")),
+            ROOT / "scripts" / "audit_office_inputs.py",
+        ]
+        for path in targets:
+            text = path.read_text(encoding="utf-8")
+            for term in forbidden:
+                self.assertNotIn(
+                    term,
+                    text,
+                    f"{path.relative_to(ROOT)} still mentions forbidden term {term!r}",
+                )
 
 
 if __name__ == "__main__":

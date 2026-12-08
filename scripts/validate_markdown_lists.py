@@ -10,7 +10,6 @@ from pathlib import Path
 from typing import Any
 
 from case_baseline import (
-    collect_structure_warnings,
     describe_ir_differences,
     load_baseline_raw,
     parse_markdown_text,
@@ -94,13 +93,12 @@ def validate_with_warnings(
     Warnings never fail the document; the CLI prints them with the ``提示：``
     prefix and still exits 0.
     """
-    ir, parse_errors, warnings = parse_markdown_text(text)
+    ir, parse_errors, warnings = parse_markdown_text(text, require_non_empty_cases=True)
     warnings = list(warnings)
     errors = list(parse_errors)
     if errors:
         return list(dict.fromkeys(errors)), list(dict.fromkeys(warnings))
 
-    warnings.extend(collect_structure_warnings(ir.get("cases")))
     errors.extend(validate_baseline(ir))
     errors.extend(_list_format_errors(text.splitlines()))
     if baseline is not None:
