@@ -9,8 +9,10 @@ from pathlib import Path
 from typing import Any
 
 from case_baseline import (
+    DEFAULT_SHEET_NAME,
     assign_missing_ids,
     canonical_tree_order,
+    canonicalize_case_traceability_refs,
     collect_structure_warnings,
     merge_artifacts_to_ir,
     renumber_cases,
@@ -32,7 +34,7 @@ from validation_utils import (
 GATE_EXITS = (
     "请选择其一：\n"
     "1. 追加 --default-design-method 指定默认设计方法（如 等价类划分）；\n"
-    "2. 去掉 --excel，仅同步 Markdown；\n"
+    "2. 去掉 --excel 与 --xmind，仅同步 Markdown；\n"
     "3. 先用 case_baseline.py export 导出 IR 补全 design_method，再用 render_cases.py 渲染。"
 )
 
@@ -44,9 +46,10 @@ def prepare_sync_ir(
     renumber: bool = False,
     id_prefix: str | None = None,
     default_design_method: str | None = None,
-    sheet_name: str = "测试用例",
+    sheet_name: str | None = None,
     xmind_path: Path | None = None,
-) -> tuple[dict[str, Any], list[str], list[str]]:
+    allow_meta_change: bool = False,
+) -> tuple[dict[str, Any], list[str], list[str], dict[str, str]]:
     """Merge the artifacts and settle IDs, traceability links and design methods."""
     excel_exists = excel_path is not None and excel_path.is_file()
     xmind_exists = xmind_path is not None and xmind_path.is_file()
@@ -55,38 +58,37 @@ def prepare_sync_ir(
         excel_path=excel_path if excel_exists else None,
         xmind_path=xmind_path if xmind_exists else None,
         primary="markdown",
-        sheet_name=sheet_name,
+        sheet_name=sheet_name or DEFAULT_SHEET_NAME,
         allow_unassigned_ids=assign_ids,
         strict_count=False,
+        allow_metadata_update=allow_meta_change,
     )
     if errors:
-        return {}, errors, warnings
-    if excel_path is None:
-        # AUD-34-3: XMind (like Markdown) does not require design_method, so the
-        # Markdown-parse hint about merging from Excel is misleading here.
-        # render_cases.py --xmind never emits it either; keep both paths aligned.
-        warnings = [
-            warning
-            for warning in warnings
-            if "design_method" not in warning
-        ]
+        return {}, errors, warnings, {}
     if not excel_exists and not xmind_exists:
+        # Pure-Markdown sync writes no Excel/XMind, so design_method hints are noise.
+        warnings = [warning for warning in warnings if "design_method" not in warning]
         ir["meta"]["coverage"] = ""
         ir["meta"]["notes"] = ""
 
-    if assign_ids:
-        assign_missing_ids(ir["cases"], id_prefix)
-    ir["cases"] = canonical_tree_order(ir["cases"])
-    warnings.extend(collect_structure_warnings(ir["cases"]))
-    if renumber:
-        renumber_cases(ir["cases"], ir["traceability"], id_prefix)
+    renumber_mapping: dict[str, str] = {}
+    try:
+        if assign_ids:
+            assign_missing_ids(ir["cases"], id_prefix)
+        ir["cases"] = canonical_tree_order(ir["cases"])
+        warnings.extend(collect_structure_warnings(ir["cases"]))
+        if renumber:
+            renumber_mapping = renumber_cases(ir["cases"], ir["traceability"], id_prefix)
+    except ValueError as exc:
+        return {}, [str(exc)], warnings, {}
 
+    canonicalize_case_traceability_refs(ir["cases"], ir["traceability"])
     entries, sync_errors, sync_warnings = sync_traceability_from_cases(
         ir["traceability"], ir["cases"]
     )
     warnings.extend(sync_warnings)
     if sync_errors:
-        return {}, sync_errors, warnings
+        return {}, sync_errors, warnings, {}
     ir["traceability"] = list(entries.values())
 
     lost = [entry["id"] for entry in ir["traceability"] if entry.get("status") == "待覆盖"]
@@ -95,14 +97,15 @@ def prepare_sync_ir(
             "以下追溯条目失去全部关联用例，已阻断同步: "
             + "、".join(lost)
             + "。请补充用例或删除该条目。"
-        ], warnings
+        ], warnings, {}
 
-    if excel_path is not None:
+    needs_design_method = excel_path is not None or xmind_path is not None
+    if needs_design_method:
         if default_design_method is not None and default_design_method not in ALLOWED_DESIGN_METHODS:
             return {}, [
                 f"--default-design-method 必须为 {'、'.join(ALLOWED_DESIGN_METHODS)} 之一，"
                 f"实际为“{default_design_method}”。"
-            ], warnings
+            ], warnings, {}
         invalid = [
             case["id"] or "无 ID 用例"
             for case in ir["cases"]
@@ -115,7 +118,7 @@ def prepare_sync_ir(
                     + "、".join(invalid)
                     + "。\n"
                     + GATE_EXITS
-                ], warnings
+                ], warnings, {}
             for case in ir["cases"]:
                 if case["design_method"] not in ALLOWED_DESIGN_METHODS:
                     case["design_method"] = default_design_method
@@ -125,10 +128,10 @@ def prepare_sync_ir(
                 if not warning.startswith("以下用例缺少 design_method")
             ]
 
-    errors = validate_baseline(ir, require_design_method=excel_path is not None)
+    errors = validate_baseline(ir, require_design_method=needs_design_method)
     if errors:
-        return {}, errors, warnings
-    return ir, [], warnings
+        return {}, errors, warnings, {}
+    return ir, [], warnings, renumber_mapping
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -141,8 +144,27 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--renumber", action="store_true", help="首轮对外汇报前或用户明确要求定稿/重排时重排全部用例 ID")
     parser.add_argument("--id-prefix", help="补号或重排使用的需求简写前缀")
     parser.add_argument("--default-design-method", help="回填缺失设计方法时使用的默认值")
-    parser.add_argument("--sheet-name", default="测试用例", help="主工作表/主画布名称")
+    parser.add_argument(
+        "--sheet-name", default=None, help="主工作表/主画布名称（仅用于定位既有文件或显式写回）"
+    )
+    parser.add_argument(
+        "--update-meta",
+        action="store_true",
+        help="允许以 Markdown 主源的元数据覆盖既有 Excel/XMind（打印 旧值 -> 新值）",
+    )
     args = parser.parse_args(argv)
+
+    if args.id_prefix is not None and not (args.assign_ids or args.renumber):
+        parser.error("--id-prefix 仅可与 --assign-ids 或 --renumber 一起使用。")
+    if (
+        args.default_design_method is not None
+        or args.sheet_name is not None
+        or args.update_meta
+    ) and not (args.excel or args.xmind):
+        parser.error(
+            "--default-design-method、--sheet-name 与 --update-meta "
+            "仅可与 --excel 或 --xmind 一起使用。"
+        )
 
     markdown_path = Path(args.from_markdown).expanduser().resolve()
     excel_path = Path(args.excel).expanduser().resolve() if args.excel else None
@@ -157,7 +179,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"XMind 路径必须是文件路径: {xmind_path}", file=sys.stderr)
         return 1
 
-    ir, errors, warnings = prepare_sync_ir(
+    ir, errors, warnings, renumber_mapping = prepare_sync_ir(
         markdown_path,
         excel_path=excel_path,
         assign_ids=args.assign_ids,
@@ -166,14 +188,13 @@ def main(argv: list[str] | None = None) -> int:
         default_design_method=args.default_design_method,
         sheet_name=args.sheet_name,
         xmind_path=xmind_path,
+        allow_meta_change=args.update_meta,
     )
     if errors:
         print("同步失败，未写出任何文件:", file=sys.stderr)
         for error in errors:
             print(f"- {error}", file=sys.stderr)
         return 1
-    if (excel_path is None or not excel_path.is_file()) and (xmind_path is None or not xmind_path.is_file()):
-        ir["meta"]["sheet_name"] = args.sheet_name
 
     staged: list[tuple[Path, Path]] = []
     staged_markdown: Path | None = None
@@ -245,6 +266,10 @@ def main(argv: list[str] | None = None) -> int:
                 file=sys.stderr,
             )
         return 1
+
+    for old_id, new_id in renumber_mapping.items():
+        if old_id != new_id:
+            print(f"{old_id} -> {new_id}")
 
     for warning in warnings:
         print(f"提示：{warning}", file=sys.stderr)

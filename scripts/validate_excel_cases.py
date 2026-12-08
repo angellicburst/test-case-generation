@@ -13,14 +13,24 @@ from case_baseline import (
     INFO_LABELS,
     TITLE_PATTERN,
     V2_HEADERS,
+    describe_ir_differences,
+    describe_meta_notes_differences,
+    load_baseline_raw,
     parse_excel_to_ir,
+    prepare_baseline_for_comparison,
     validate_baseline,
     validate_sheet_name,
 )
-from validation_utils import configure_utf8_stdio, is_valid_date_or_placeholder
+from validation_utils import (
+    configure_utf8_stdio,
+    is_valid_date_or_placeholder,
+    validate_excel_multiline_format,
+)
 
 REQUIRED_INFO_LABELS = ("需求名称", "上线日期", "用例数量")
 COUNT_PATTERN = re.compile(r"[0-9]+")
+DEFAULT_SHEET_NAME = "测试用例"
+LIST_FIELD_COLUMNS = tuple(range(7, 12))
 REQUIREMENTS_FILE = Path(__file__).resolve().parents[1] / "requirements.txt"
 
 
@@ -109,9 +119,16 @@ def validate_info_sheet(workbook: Any, expected_count: int) -> list[str]:
         elif len(rows) > 1:
             errors.append(f"生成说明字段“{label}”重复出现 {len(rows)} 次。")
         else:
-            values[label] = _cell_text(info.cell(row=rows[0], column=2).value)
+            value_cell = info.cell(row=rows[0], column=2)
+            values[label] = _cell_text(value_cell.value)
             if "[待确认]" in values[label]:
                 errors.append(f"生成说明字段“{label}”不得包含 [待确认] 标记。")
+            if label == "用例数量" and value_cell.data_type != "s":
+                errors.append(
+                    "生成说明字段“用例数量”必须为纯文本非负整数字符串"
+                    "（单元格类型须为文本），"
+                    f"实际单元格类型为 {value_cell.data_type}。"
+                )
 
     if all(len(label_rows[label]) == 1 for label in INFO_LABELS):
         actual_rows = [label_rows[label][0] for label in INFO_LABELS]
@@ -197,11 +214,46 @@ def _title_errors(workbook: Any, sheet: Any) -> list[str]:
     return errors
 
 
-def validate_excel_file(file_path: Path, sheet_name: str = "测试用例") -> list[str]:
-    """Validate one workbook without any external traceability matrix."""
+def _validate_case_list_cells(ws: Any, errors: list[str]) -> None:
+    """Check G–K list cells: single item unnumbered, several items numbered."""
+    for row in range(3, (ws.max_row or 0) + 1):
+        if not _row_has_content(ws, row, len(V2_HEADERS)):
+            continue
+        for column in LIST_FIELD_COLUMNS:
+            cell = ws.cell(row=row, column=column)
+            if cell.data_type == "f":
+                continue
+            for message in validate_excel_multiline_format(cell.value):
+                errors.append(
+                    f"主工作表第 {row} 行第 {_column_letter(column)} 列"
+                    f"（{V2_HEADERS[column - 1]}）：{message}"
+                )
+
+
+def validate_excel_file(
+    file_path: Path,
+    sheet_name: str | None = None,
+    baseline: dict[str, Any] | None = None,
+) -> list[str]:
+    """Validate one workbook, optionally comparing it with a merged IR baseline."""
     errors: list[str] = []
     if not file_path.is_file():
         return [f"文件不存在: {file_path}"]
+
+    prepared_baseline: dict[str, Any] | None = None
+    if baseline is not None:
+        prepared_baseline, baseline_errors = prepare_baseline_for_comparison(
+            baseline, require_design_method=True
+        )
+        if baseline_errors:
+            return list(dict.fromkeys(baseline_errors))
+
+    if sheet_name is None:
+        sheet_name = (
+            prepared_baseline["meta"]["sheet_name"]
+            if prepared_baseline is not None
+            else DEFAULT_SHEET_NAME
+        )
 
     sheet_name_errors = validate_sheet_name(sheet_name, label="主工作表名")
     if sheet_name_errors:
@@ -259,6 +311,7 @@ def validate_excel_file(file_path: Path, sheet_name: str = "测试用例") -> li
                 errors.append("“待确认项”工作表至少需要 1 行有效数据，禁止空壳工作表。")
 
         errors.extend(validate_info_sheet(workbook, _count_case_rows(sheet)))
+        _validate_case_list_cells(sheet, errors)
     finally:
         workbook.close()
 
@@ -272,6 +325,23 @@ def validate_excel_file(file_path: Path, sheet_name: str = "测试用例") -> li
                 require_tree_fields=False,
             )
         )
+        if prepared_baseline is not None:
+            errors.extend(
+                describe_ir_differences(
+                    prepared_baseline,
+                    ir,
+                    "基线 IR",
+                    "Excel",
+                    include_tree_fields=False,
+                    include_design_method=True,
+                    compare_case_order=True,
+                )
+            )
+            errors.extend(
+                describe_meta_notes_differences(
+                    prepared_baseline, ir, "基线 IR", "Excel"
+                )
+            )
     return list(dict.fromkeys(errors))
 
 
@@ -289,15 +359,33 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("path", nargs="?", type=Path, help="要校验的 .xlsx 文件路径")
     parser.add_argument("--path", dest="opt_path", type=Path, help="要校验的 .xlsx 文件路径")
     parser.add_argument(
-        "--sheet-name", default="测试用例", help="主工作表名称（默认为“测试用例”）"
+        "--sheet-name",
+        default=None,
+        help="主工作表名称（默认取基线 meta.sheet_name，没有基线时为“测试用例”）",
     )
+    parser.add_argument("--baseline", type=Path, help="可选的合并 IR，用于比对差异")
     args = parser.parse_args(argv)
 
+    if args.path is not None and args.opt_path is not None:
+        parser.error("位置参数 path 与 --path 不得同时提供，请只保留一个。")
     target = args.opt_path or args.path
     if target is None:
         parser.error("必须提供 .xlsx 文件路径")
 
-    errors = validate_excel_file(target, sheet_name=args.sheet_name)
+    baseline: dict[str, Any] | None = None
+    if args.baseline is not None:
+        try:
+            baseline = load_baseline_raw(args.baseline)
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        if not isinstance(baseline, dict):
+            print("IR 根节点必须是对象。", file=sys.stderr)
+            return 1
+
+    errors = validate_excel_file(
+        target, sheet_name=args.sheet_name, baseline=baseline
+    )
     if errors:
         print(f"Excel 校验失败: 发现 {len(errors)} 处错误:", file=sys.stderr)
         for index, error in enumerate(errors, start=1):

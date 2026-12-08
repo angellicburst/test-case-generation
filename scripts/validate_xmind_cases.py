@@ -21,7 +21,9 @@ from case_baseline import (
     _parse_xmind_from_content,
     _topic_attached_children,
     describe_ir_differences,
+    describe_meta_notes_differences,
     load_baseline_raw,
+    normalize_meta,
     prepare_baseline_for_comparison,
     read_xmind_archive_safe,
     validate_baseline,
@@ -29,32 +31,11 @@ from case_baseline import (
 )
 from validation_utils import configure_utf8_stdio
 
+DEFAULT_SHEET_NAME = "测试用例"
+
 
 def _dedupe(errors: list[str]) -> list[str]:
     return list(dict.fromkeys(errors))
-
-
-def _short_text(value: Any, limit: int = 40) -> str:
-    text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
-    return text if len(text) <= limit else text[:limit] + "…"
-
-
-def _coverage_notes_differences(
-    prepared_baseline: dict[str, Any], parsed_ir: dict[str, Any]
-) -> list[str]:
-    """Compare root notes (coverage/notes) that IR-level diffing skips."""
-    errors: list[str] = []
-    base_meta = prepared_baseline.get("meta") or {}
-    parsed_meta = parsed_ir.get("meta") or {}
-    for field, label in (("coverage", "覆盖范围"), ("notes", "补充说明")):
-        base_value = base_meta.get(field, "")
-        parsed_value = parsed_meta.get(field, "")
-        if base_value != parsed_value:
-            errors.append(
-                f"根备注{label}不一致：基线 IR={_short_text(base_value)}，"
-                f"XMind={_short_text(parsed_value)}。"
-            )
-    return errors
 
 
 def _decode_json(
@@ -285,12 +266,12 @@ def validate_xmind_file_with_ir(
     if ir:
         errors.extend(
             validate_baseline(
-                ir, require_design_method=False, require_tree_fields=True
+                ir, require_design_method=True, require_tree_fields=True
             )
         )
         if baseline is not None:
             prepared, preparation_errors = prepare_baseline_for_comparison(
-                baseline, require_design_method=False
+                baseline, require_design_method=True
             )
             errors.extend(preparation_errors)
             if prepared:
@@ -305,7 +286,11 @@ def validate_xmind_file_with_ir(
                         compare_case_order=True,
                     )
                 )
-                errors.extend(_coverage_notes_differences(prepared, ir))
+                errors.extend(
+                    describe_meta_notes_differences(
+                        prepared, ir, "基线 IR", "XMind"
+                    )
+                )
     return ir, _dedupe(errors)
 
 
@@ -328,11 +313,15 @@ def main(argv: list[str] | None = None) -> int:
         "--path", dest="opt_path", type=Path, help="要校验的 .xmind 文件路径"
     )
     parser.add_argument(
-        "--sheet-name", default="测试用例", help="主画布名称（默认为“测试用例”）"
+        "--sheet-name",
+        default=None,
+        help="主画布名称（默认取基线 meta.sheet_name，没有基线时为“测试用例”）",
     )
     parser.add_argument("--baseline", help="用于比对的基线 IR JSON 路径")
     args = parser.parse_args(argv)
 
+    if args.path is not None and args.opt_path is not None:
+        parser.error("位置参数 path 与 --path 不得同时提供，请只保留一个。")
     target = args.opt_path or args.path
     if target is None:
         parser.error("必须提供 .xmind 文件路径")
@@ -345,8 +334,16 @@ def main(argv: list[str] | None = None) -> int:
             print(str(exc), file=sys.stderr)
             return 1
 
+    sheet_name = args.sheet_name
+    if sheet_name is None:
+        sheet_name = (
+            normalize_meta(baseline.get("meta"))["sheet_name"]
+            if isinstance(baseline, dict)
+            else DEFAULT_SHEET_NAME
+        )
+
     ir, errors = validate_xmind_file_with_ir(
-        target, sheet_name=args.sheet_name, baseline=baseline
+        target, sheet_name=sheet_name, baseline=baseline
     )
     if errors:
         print(f"XMind 校验失败: 发现 {len(errors)} 处错误:", file=sys.stderr)

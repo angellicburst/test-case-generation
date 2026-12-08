@@ -40,18 +40,24 @@ from validation_utils import (
 
 SCHEMA_VERSION = "2.0"
 REQUIREMENTS_FILE = Path(__file__).resolve().parents[1] / "requirements.txt"
+DEFAULT_SHEET_NAME = "测试用例"
 RESERVED_SHEET_NAMES = ("生成说明", "需求追溯", "待确认项")
 SHEET_NAME_INVALID_PATTERN = re.compile(r"[:\\/?*\[\]\r\n]")
 PLACEHOLDER_IDS = {"", "TC-NEW", "NEW"}
-ID_PATTERN = re.compile(r"^(.+?)-(\d+)$")
 ID_INVALID_PATTERN = re.compile(r"[\s,\[\]，]")
+CASE_ID_PREFIX_PATTERN = re.compile(r"^TC-[A-Z0-9]{2,8}\Z", re.ASCII)
+CASE_ID_PATTERN = re.compile(r"^(TC-[A-Z0-9]{2,8})-(\d{3,})\Z", re.ASCII)
 TITLE_PATTERN = re.compile(r"^测试用例\s*-\s*(.+?)\s*-\s*\[(.+)\]\s*$")
 EXCEL_TITLE_MODULE_PATTERN = re.compile(r"^\[([^\]\r\n]+)\] ([^\r\n]+)$")
 COUNT_PATTERN = re.compile(r"^>\s*用例数量[:：]\s*用例\s*(\d+)\s*条\s*$")
 CASE_LINE_PATTERN = re.compile(r"^(\s*)- \[ \] \[([^\]\r\n]+)\] (正向|反向)-(.+)-(P[0-4])\s*$")
 UNPREFIXED_CASE_LINE_PATTERN = re.compile(r"^(\s*)- \[ \] (正向|反向)-(.+)-(P[0-4])\s*$")
 CASE_TYPE_ORDER = {name: index for index, name in enumerate(ALLOWED_CASE_TYPES)}
-CASE_ID_IN_TITLE_PATTERN = re.compile(r"TC-[A-Z0-9]+-\d+")
+CASE_ID_IN_TITLE_PATTERN = re.compile(
+    r"(?<![A-Za-z0-9])TC(?:-[A-Za-z0-9]+)*-\d+(?![A-Za-z0-9])",
+    re.IGNORECASE | re.ASCII,
+)
+TITLE_LEADING_BRACKET_PATTERN = re.compile(r"^\[[^\]\r\n]+\]")
 REF_LINE_PATTERN = re.compile(r"^\s*> (?:\[([^\[\]]+)\])?\s*追溯[:：]\s*(.+?)\s*$")
 FIELD_PATTERN = re.compile(r"^- (前置操作|测试数据|测试步骤|预期结果|后置操作)$")
 ITEM_PATTERN = re.compile(r"^(?:[-*+]|\d+\.)\s+(.*)$")
@@ -151,7 +157,7 @@ def normalize_meta(raw: Any) -> dict[str, Any]:
         "release_date": release_date,
         "coverage": _multiline(meta.get("coverage")),
         "notes": _multiline(meta.get("notes")),
-        "sheet_name": _text(meta.get("sheet_name")) or "测试用例",
+        "sheet_name": _text(meta.get("sheet_name")) or DEFAULT_SHEET_NAME,
     }
 
 
@@ -168,6 +174,45 @@ def validate_sheet_name(name: str, label: str = "工作表名") -> list[str]:
     if name.startswith("'") or name.endswith("'"):
         errors.append(f"{label}不得以单引号开头或结尾。")
     return errors
+
+
+CASE_ID_FORMAT_HINT = "TC-{需求简写}-{三位及以上流水号}"
+
+
+def validate_case_id(case_id: Any) -> str | None:
+    """Return an error message when ``case_id`` breaks the ID contract."""
+    if case_id is None:
+        raw = ""
+    elif isinstance(case_id, str):
+        raw = case_id
+    else:
+        raw = str(case_id)
+    text = raw.strip()
+    if not text:
+        return "用例 ID 不能为空。"
+    if raw != text:
+        return f"用例 ID '{text}' 含首尾空白或换行。"
+    if CASE_ID_PATTERN.match(text):
+        return None
+    if ID_INVALID_PATTERN.search(text):
+        return f"用例 ID '{text}' 含非法字符（空白、逗号或方括号）。"
+    return (
+        f"用例 ID '{text}' 不符合格式 {CASE_ID_FORMAT_HINT}"
+        "（需求简写为 2~8 位大写字母或数字）。"
+    )
+
+
+def validate_id_prefix(prefix: Any) -> str | None:
+    """Return an error message when a non-empty ``--id-prefix`` is malformed."""
+    text = _text(prefix)
+    if not text:
+        return None
+    if CASE_ID_PREFIX_PATTERN.match(text):
+        return None
+    return (
+        f"id-prefix '{text}' 不符合格式 TC-{{需求简写}}"
+        "（2~8 位大写字母或数字，例如 TC-SLXQ）。"
+    )
 
 
 def normalize_case(raw: Any) -> dict[str, Any]:
@@ -209,8 +254,9 @@ def normalize_baseline(payload: Any) -> dict[str, Any]:
         entries = []
     raw_cases = payload.get("cases")
     cases = [normalize_case(case) for case in raw_cases] if isinstance(raw_cases, (list, tuple)) else []
+    raw_version = payload.get("schema_version")
     return {
-        "schema_version": SCHEMA_VERSION,
+        "schema_version": raw_version if isinstance(raw_version, str) else "",
         "meta": normalize_meta(payload.get("meta")),
         "traceability": entries,
         "cases": cases,
@@ -256,7 +302,9 @@ def validate_baseline(
     if not isinstance(payload, dict):
         return ["IR 根节点必须是对象。"]
 
-    if "schema_version" in payload and (
+    if "schema_version" not in payload:
+        errors.append(f"schema_version 缺失，必须为字符串 \"{SCHEMA_VERSION}\"。")
+    elif (
         not isinstance(payload["schema_version"], str)
         or payload["schema_version"] != SCHEMA_VERSION
     ):
@@ -368,8 +416,9 @@ def validate_baseline(
                     f"{label}缺少用例 ID，请先执行 --assign-ids 或在 IR 中填写 TC-{{需求简写}}-流水号。"
                 )
         else:
-            if ID_INVALID_PATTERN.search(case_id):
-                errors.append(f"{label}的用例 ID '{case_id}' 含非法字符（空白、逗号或方括号）。")
+            case_id_error = validate_case_id(case_id)
+            if case_id_error:
+                errors.append(f"{label}的{case_id_error}")
             elif case_id in seen_ids:
                 errors.append(f"用例 ID 重复: '{case_id}'。")
             seen_ids.add(case_id)
@@ -420,6 +469,14 @@ def validate_baseline(
         else:
             if case["module"] and title.startswith(f"[{case['module']}]"):
                 errors.append(f"{label}（{case_id}）的 title 不得包含模块前缀“[{case['module']}]”。")
+            bracket_hit = TITLE_LEADING_BRACKET_PATTERN.match(title)
+            if bracket_hit and not (
+                case["module"] and title.startswith(f"[{case['module']}]")
+            ):
+                errors.append(
+                    f"{label}（{case_id}）的 title 不得以方括号标记"
+                    f"“{bracket_hit.group(0)}”开头。"
+                )
             if _has_newline(title):
                 errors.append(f"{label}（{case_id}）的 title 不得包含换行。")
             elif title.startswith(("正向-", "反向-")):
@@ -442,7 +499,9 @@ def validate_baseline(
 
         if require_design_method:
             if not case["design_method"]:
-                errors.append(f"{label}（{case_id}）缺少 design_method，生成 Excel 时必须填写。")
+                errors.append(
+                    f"{label}（{case_id}）缺少 design_method，生成 Excel/XMind 时必须填写。"
+                )
             elif case["design_method"] not in ALLOWED_DESIGN_METHODS:
                 errors.append(
                     f"{label}（{case_id}）的 design_method 必须为 "
@@ -543,6 +602,32 @@ TRACE_COMPARE_FIELDS = ("source", "location", "rule", "issue", "assumption", "qu
 def _short(value: Any, limit: int = 40) -> str:
     text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
     return text if len(text) <= limit else text[:limit] + "…"
+
+
+META_NOTE_FIELDS = (("coverage", "覆盖范围"), ("notes", "补充说明"))
+
+
+def describe_meta_notes_differences(
+    base: Any,
+    other: Any,
+    base_label: str = "Markdown",
+    other_label: str = "Excel",
+) -> list[str]:
+    """Compare root notes (coverage/notes), which ``describe_ir_differences`` skips."""
+    if not isinstance(base, dict) or not isinstance(other, dict):
+        return []
+    base_meta = normalize_meta(base.get("meta"))
+    other_meta = normalize_meta(other.get("meta"))
+    errors: list[str] = []
+    for field, label in META_NOTE_FIELDS:
+        base_value = base_meta[field]
+        other_value = other_meta[field]
+        if base_value != other_value:
+            errors.append(
+                f"根备注{label}不一致：{base_label}={_short(base_value)}，"
+                f"{other_label}={_short(other_value)}。"
+            )
+    return errors
 
 
 def _trace_signature(
@@ -692,7 +777,7 @@ def _most_common_prefix(cases: list[dict[str, Any]]) -> str:
     counts: Counter[str] = Counter()
     order: list[str] = []
     for case in cases:
-        match = ID_PATTERN.match(case["id"])
+        match = CASE_ID_PATTERN.match(case["id"])
         if not match:
             continue
         prefix = match.group(1)
@@ -705,15 +790,21 @@ def _most_common_prefix(cases: list[dict[str, Any]]) -> str:
 
 
 def assign_missing_ids(cases: list[dict[str, Any]], id_prefix: str | None = None) -> list[str]:
+    explicit_prefix = _text(id_prefix)
+    if explicit_prefix:
+        prefix_error = validate_id_prefix(explicit_prefix)
+        if prefix_error:
+            raise ValueError(prefix_error)
+
     used = {case["id"] for case in cases if case["id"] not in PLACEHOLDER_IDS}
     prefix_max: dict[str, int] = {}
     for case_id in used:
-        match = ID_PATTERN.match(case_id)
+        match = CASE_ID_PATTERN.match(case_id)
         if match:
             prefix = match.group(1)
             prefix_max[prefix] = max(prefix_max.get(prefix, 0), int(match.group(2)))
 
-    prefix = _text(id_prefix) or _most_common_prefix(cases) or "TC-CASE"
+    prefix = explicit_prefix or _most_common_prefix(cases) or "TC-CASE"
     number = prefix_max.get(prefix, 0)
     assigned: list[str] = []
     for case in cases:
@@ -764,6 +855,40 @@ def canonical_traceability_order(
     return covered + pending
 
 
+def canonicalize_case_traceability_refs(
+    cases: list[dict[str, Any]],
+    traceability: Any,
+) -> None:
+    """Sort every case's ``traceability_refs`` into traceability-table order.
+
+    Unknown references sort last and duplicates are kept verbatim: both are
+    validator errors, so the settler must not hide them by deduplicating.
+    """
+    entries = (
+        traceability.values()
+        if isinstance(traceability, dict)
+        else traceability or []
+    )
+    rank: dict[str, int] = {}
+    for index, entry in enumerate(entries):
+        if not isinstance(entry, dict):
+            continue
+        trace_id = _text(entry.get("id"))
+        if trace_id and trace_id not in rank:
+            rank[trace_id] = index
+    unknown_rank = len(rank)
+    for case in cases:
+        if not isinstance(case, dict):
+            continue
+        refs = case.get("traceability_refs")
+        if not isinstance(refs, (list, tuple)):
+            continue
+        case["traceability_refs"] = sorted(
+            list(refs),
+            key=lambda ref: rank.get(_text(ref), unknown_rank),
+        )
+
+
 PLACEHOLDER_ITEM_WORDS = {"无", "无。", "暂无", "n/a", "none"}
 
 
@@ -810,6 +935,9 @@ def prepare_render_ir(
     This is the single owner of the render pipeline: draft pre-check →
     normalization/settlement → final full validation.
     """
+    prefix_error = validate_id_prefix(id_prefix) if assign_ids else None
+    if prefix_error:
+        return {}, [prefix_error], []
     errors = validate_baseline(
         raw,
         allow_unassigned_ids=assign_ids,
@@ -821,6 +949,7 @@ def prepare_render_ir(
         return {}, errors, []
 
     ir = normalize_baseline(raw)
+    canonicalize_case_traceability_refs(ir["cases"], ir["traceability"])
     if assign_ids:
         assign_missing_ids(ir["cases"], id_prefix)
     ir["cases"] = canonical_tree_order(ir["cases"])
@@ -923,15 +1052,30 @@ def renumber_cases(
     traceability: Any,
     id_prefix: str | None = None,
 ) -> dict[str, str]:
+    explicit = _text(id_prefix)
+    if explicit:
+        prefix_error = validate_id_prefix(explicit)
+        if prefix_error:
+            raise ValueError(prefix_error)
+    invalid = [
+        case["id"] or "空 ID"
+        for case in cases
+        if not CASE_ID_PATTERN.match(case["id"])
+    ]
+    if invalid:
+        raise ValueError(
+            f"以下用例 ID 不符合格式 {CASE_ID_FORMAT_HINT}，无法重排："
+            + "、".join(invalid)
+            + "。请先修正为合规 ID 或使用 assign-ids 补号。"
+        )
+
     ordered = canonical_tree_order(cases)
     cases[:] = ordered
-    default_prefix = _most_common_prefix(cases) or "TC-CASE"
-    explicit = _text(id_prefix)
     counters: dict[str, int] = {}
     mapping: dict[str, str] = {}
     for case in cases:
         old_id = case["id"]
-        prefix = explicit or (ID_PATTERN.match(old_id).group(1) if ID_PATTERN.match(old_id) else default_prefix)
+        prefix = explicit or CASE_ID_PATTERN.match(old_id).group(1)
         counters[prefix] = counters.get(prefix, 0) + 1
         new_id = f"{prefix}-{counters[prefix]:03d}"
         mapping[old_id] = new_id
@@ -1302,6 +1446,7 @@ def parse_markdown_text(
     malformed_occupied_modules: set[int] = set()
     malformed_occupied_groups: set[int] = set()
     malformed_case_detected = False
+    seen_ungrouped_in_module = False
     current_module_line: int | None = None
     current_group_line: int | None = None
     title_line_no: int | None = None
@@ -1350,6 +1495,7 @@ def parse_markdown_text(
                 continue
             module = node_text.strip()
             group = ""
+            seen_ungrouped_in_module = False
             module_nodes.append((module, line_no))
             current_module_line = line_no
             current_group_line = None
@@ -1358,6 +1504,10 @@ def parse_markdown_text(
         if indent == 2 and not node_text.startswith("["):
             if not module:
                 errors.append(f"第 {line_no} 行：分组之前缺少功能模块节点。")
+            elif seen_ungrouped_in_module:
+                errors.append(
+                    f"第 {line_no} 行：模块“{module}”下的无分组用例必须排在具名子模块之后。"
+                )
             group = node_text.strip()
             group_nodes.append((group, line_no))
             current_group_line = line_no
@@ -1438,6 +1588,8 @@ def parse_markdown_text(
                 f"第 {line_no} 行：用例缩进为 4 个空格但之前缺少分组节点（无分组时应缩进 2 个空格）。"
             )
         case_group = group if indent == 4 else ""
+        if indent == 2 and module:
+            seen_ungrouped_in_module = True
         if case_title != case_title.strip():
             errors.append(f"第 {line_no} 行：用例标题不得包含首尾空白。")
         title_hit = CASE_ID_IN_TITLE_PATTERN.search(case_title)
@@ -1733,48 +1885,7 @@ def _parse_traceability_sheet(
     return entries
 
 
-def _merge_duplicate_entries(
-    entries: list[dict[str, Any]], warnings: list[str]
-) -> list[dict[str, Any]]:
-    """Merge identical trace rows; preserve same-ID rows with conflicting content."""
-    by_id: dict[str, dict[str, Any]] = {}
-    result: list[dict[str, Any]] = []
-    dropped = 0
-    for entry in entries:
-        trace_id = _text(entry.get("id"))
-        if trace_id and trace_id in by_id:
-            target = by_id[trace_id]
-            if _entry_content_key(entry) == _entry_content_key(target):
-                if _text(entry.get("status")) != "待确认":
-                    for case_id in entry.get("case_ids", []):
-                        if case_id not in target.setdefault("case_ids", []):
-                            target["case_ids"].append(case_id)
-                dropped += 1
-                continue
-        if trace_id:
-            by_id.setdefault(trace_id, entry)
-        result.append(entry)
-    if dropped:
-        warnings.append(f"合并了 {dropped} 条重复的追溯条目。")
-    return result
-
-
-def _entry_content_key(entry: dict[str, Any]) -> tuple[str, ...]:
-    return tuple(
-        _text(entry.get(field))
-        for field in (
-            "status",
-            "source",
-            "location",
-            "rule",
-            "issue",
-            "assumption",
-            "question",
-        )
-    )
-
-
-def _conflicting_trace_id_errors(
+def _duplicate_trace_id_errors(
     entries: list[Any], source_label: str
 ) -> list[str]:
     seen: set[str] = set()
@@ -1787,7 +1898,7 @@ def _conflicting_trace_id_errors(
             continue
         if trace_id in seen:
             errors.append(
-                f"{source_label} 存在冲突的重复追溯 ID: '{trace_id}'。"
+                f"{source_label} 存在重复追溯 ID: '{trace_id}'。"
             )
         else:
             seen.add(trace_id)
@@ -1797,10 +1908,9 @@ def _conflicting_trace_id_errors(
 def parse_excel_to_ir(
     excel_path: str | Path,
     sheet_name: str = "测试用例",
-    merge_duplicates: bool = False,
 ) -> tuple[dict[str, Any], list[str], list[str]]:
     ir, errors, warnings, _sheetnames = _parse_excel_with_sheets(
-        excel_path, sheet_name=sheet_name, merge_duplicates=merge_duplicates
+        excel_path, sheet_name=sheet_name
     )
     return ir, errors, warnings
 
@@ -1808,7 +1918,6 @@ def parse_excel_to_ir(
 def _parse_excel_with_sheets(
     excel_path: str | Path,
     sheet_name: str = "测试用例",
-    merge_duplicates: bool = False,
 ) -> tuple[dict[str, Any], list[str], list[str], list[str]]:
     path = Path(excel_path)
     openpyxl = _require_openpyxl()
@@ -1851,8 +1960,6 @@ def _parse_excel_with_sheets(
             errors.append("工作簿缺少“需求追溯”工作表。")
         if "待确认项" in sheetnames:
             entries.extend(_parse_traceability_sheet(workbook["待确认项"], "待确认", errors))
-        if merge_duplicates:
-            entries = _merge_duplicate_entries(entries, warnings)
 
         ir = {
             "schema_version": SCHEMA_VERSION,
@@ -2078,9 +2185,9 @@ def _parse_xmind_case_labels(
     label_list = _expect_list(labels, f"{context}的 labels ", errors)
     if label_list is None:
         return empty
-    if len(label_list) not in (3, 4):
+    if len(label_list) != 4:
         errors.append(
-            f"{context}的 labels 长度必须为 3 或 4，实际为 {len(label_list)}。"
+            f"{context}的 labels 长度必须为 4，实际为 {len(label_list)}。"
         )
         return empty
     if any(not isinstance(item, str) for item in label_list):
@@ -2088,8 +2195,8 @@ def _parse_xmind_case_labels(
         return empty
 
     case_type, priority = label_list[0], label_list[1]
-    design_method = label_list[2] if len(label_list) == 4 else ""
-    trace_label = label_list[-1]
+    design_method = label_list[2]
+    trace_label = label_list[3]
     if case_type not in ALLOWED_CASE_TYPES:
         errors.append(
             f"{context}的 labels 第 1 项必须为 {'、'.join(ALLOWED_CASE_TYPES)} 之一。"
@@ -2098,7 +2205,7 @@ def _parse_xmind_case_labels(
         errors.append(
             f"{context}的 labels 第 2 项必须为 {'、'.join(ALLOWED_PRIORITIES)} 之一。"
         )
-    if design_method and design_method not in ALLOWED_DESIGN_METHODS:
+    if design_method not in ALLOWED_DESIGN_METHODS:
         errors.append(
             f"{context}的 labels 第 3 项必须为 {'、'.join(ALLOWED_DESIGN_METHODS)} 之一。"
         )
@@ -2471,11 +2578,15 @@ def _parse_xmind_traceability_sheet(
             if not value:
                 errors.append(f"追溯条目“{trace_id}”的“{prefix.strip()}”不能为空。")
             if key == "case_ids":
-                entry[key] = [
-                    item.strip()
-                    for item in re.split(r"[,，]", value)
-                    if item.strip()
-                ]
+                if not value:
+                    entry[key] = []
+                    continue
+                case_ids, case_id_errors = parse_trace_id_list(value)
+                errors.extend(
+                    f"追溯条目“{trace_id}”的“{prefix.strip()}”：{message}"
+                    for message in case_id_errors
+                )
+                entry[key] = case_ids
             else:
                 entry[key] = value
         entry["status"] = status
@@ -2592,10 +2703,185 @@ def parse_xmind_to_ir(
 # ---------------------------------------------------------------------------
 
 
-def _fill_missing_lists(target: dict[str, Any], source: dict[str, Any]) -> None:
-    for field in ("pre_operations", "test_data", "steps", "expected_results", "post_operations"):
-        if not target[field] and source.get(field):
-            target[field] = list(source[field])
+CASE_LIST_FIELDS = (
+    "pre_operations",
+    "test_data",
+    "steps",
+    "expected_results",
+    "post_operations",
+)
+META_CONFLICT_FIELDS = (
+    ("requirement_name", "需求名称"),
+    ("release_date", "上线日期"),
+)
+META_NOTE_CONFLICT_FIELDS = (
+    ("coverage", "覆盖范围"),
+    ("notes", "补充说明"),
+)
+
+
+def _case_index(ir: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    return {
+        case["id"]: case
+        for case in ir.get("cases") or []
+        if isinstance(case, dict) and case.get("id")
+    }
+
+
+def _supplement_cases(
+    base_case: dict[str, Any], supplements: list[tuple[str, dict[str, Any]]]
+) -> list[dict[str, Any]]:
+    """Return the same case (by ID) from each supplement, primary order kept."""
+    case_id = base_case.get("id")
+    if not case_id:
+        return []
+    found: list[dict[str, Any]] = []
+    for _name, ir in supplements:
+        counterpart = _case_index(ir).get(case_id)
+        if counterpart is not None:
+            found.append(counterpart)
+    return found
+
+
+def _fill_case_field(
+    target: dict[str, Any], field: str, counterparts: list[dict[str, Any]]
+) -> None:
+    """Fill one empty case field from the first non-empty supplement value."""
+    if target.get(field):
+        return
+    for counterpart in counterparts:
+        value = counterpart.get(field)
+        if value:
+            target[field] = list(value) if isinstance(value, list) else value
+            return
+
+
+def _fill_meta_field(
+    base_meta: dict[str, Any], field: str, sources: list[dict[str, Any]]
+) -> None:
+    """Fill one empty meta field from the first non-empty supplement value."""
+    if base_meta.get(field):
+        return
+    for ir in sources:
+        value = (ir.get("meta") or {}).get(field)
+        if value:
+            base_meta[field] = value
+            return
+
+
+def _supplement_sheet_name(supplements: list[tuple[str, dict[str, Any]]]) -> str | None:
+    for _name, ir in supplements:
+        candidate = _text((ir.get("meta") or {}).get("sheet_name"))
+        if candidate and candidate != DEFAULT_SHEET_NAME:
+            return candidate
+    return None
+
+
+def _resolve_sheet_name(
+    base: dict[str, Any],
+    supplements: list[tuple[str, dict[str, Any]]],
+    explicit: str | None,
+) -> None:
+    """Apply the C3 precedence: explicit > primary non-default > supplement > default."""
+    meta = base["meta"]
+    if explicit and explicit != DEFAULT_SHEET_NAME:
+        meta["sheet_name"] = explicit
+        return
+    base_name = _text(meta.get("sheet_name")) or DEFAULT_SHEET_NAME
+    if base_name != DEFAULT_SHEET_NAME:
+        meta["sheet_name"] = base_name
+        return
+    meta["sheet_name"] = _supplement_sheet_name(supplements) or DEFAULT_SHEET_NAME
+
+
+def _metadata_conflict_errors(sources: list[tuple[str, dict[str, Any]]]) -> list[str]:
+    """List every source's concrete value for metadata that cannot be merged."""
+    fields = list(META_CONFLICT_FIELDS)
+    # Markdown carries neither coverage nor notes, so those fields only conflict
+    # when no Markdown source is present.
+    if all(name != "Markdown" for name, _ir in sources):
+        fields.extend(META_NOTE_CONFLICT_FIELDS)
+    errors: list[str] = []
+    for field, label in fields:
+        values = [(name, ir["meta"].get(field)) for name, ir in sources]
+        # An empty value is a missing value, not a conflicting one; it is handled
+        # by the backfill whitelist below.
+        non_empty = {value for _name, value in values if value}
+        if len(non_empty) <= 1:
+            continue
+        errors.append(
+            f"{label}不一致："
+            + "，".join(
+                f"{name}={_short(value)}" for name, value in values
+            )
+            + "。"
+        )
+    return errors
+
+
+def _metadata_update_warnings(
+    base_name: str,
+    base: dict[str, Any],
+    supplements: list[tuple[str, dict[str, Any]]],
+) -> list[str]:
+    """Report ``old -> new`` for every metadata value the primary source wins."""
+    warnings: list[str] = []
+    base_meta = base["meta"]
+    fields = list(META_CONFLICT_FIELDS)
+    # Coverage/notes are only authoritative when the primary is not Markdown,
+    # which never carries them.
+    if base_name != "Markdown" and all(
+        name != "Markdown" for name, _ir in supplements
+    ):
+        fields.extend(META_NOTE_CONFLICT_FIELDS)
+    for field, label in fields:
+        new_value = base_meta.get(field)
+        for name, ir in supplements:
+            old_value = (ir.get("meta") or {}).get(field)
+            if old_value == new_value or not old_value or not new_value:
+                continue
+            warnings.append(
+                f"{label}以主源为准：旧值“{_short(old_value)}”（{name}）"
+                f" -> 新值“{_short(new_value)}”（{base_name}，主源）。"
+            )
+    return warnings
+
+
+def _backfill_from_supplements(
+    base: dict[str, Any],
+    primary: str,
+    supplements: list[tuple[str, dict[str, Any]]],
+) -> None:
+    """Backfill only the fields each primary source is allowed to receive.
+
+    A supplement never overwrites a value the primary already has, so a field
+    the primary explicitly deleted stays deleted.
+    """
+    meta = base["meta"]
+    if primary == "markdown":
+        for case in base["cases"]:
+            counterparts = _supplement_cases(case, supplements)
+            _fill_case_field(case, "design_method", counterparts)
+        for field, _label in META_NOTE_CONFLICT_FIELDS:
+            _fill_meta_field(meta, field, [ir for _name, ir in supplements])
+        return
+
+    if primary == "xmind":
+        for case in base["cases"]:
+            counterparts = _supplement_cases(case, supplements)
+            _fill_case_field(case, "design_method", counterparts)
+        excel_sources = [ir for name, ir in supplements if name == "Excel"]
+        for field in ("title", "requirement_name", "release_date", "coverage", "notes"):
+            _fill_meta_field(meta, field, excel_sources)
+        return
+
+    # primary == "excel"
+    for case in base["cases"]:
+        counterparts = _supplement_cases(case, supplements)
+        for field in ("group", "polarity", *CASE_LIST_FIELDS):
+            _fill_case_field(case, field, counterparts)
+    for field in ("title", "requirement_name", "release_date"):
+        _fill_meta_field(meta, field, [ir for _name, ir in supplements])
 
 
 def merge_artifacts_to_ir(
@@ -2607,6 +2893,7 @@ def merge_artifacts_to_ir(
     strict_count: bool = True,
     require_consistency: bool = False,
     xmind_path: str | Path | None = None,
+    allow_metadata_update: bool = False,
 ) -> tuple[dict[str, Any], list[str], list[str]]:
     errors: list[str] = []
     warnings: list[str] = []
@@ -2630,14 +2917,15 @@ def merge_artifacts_to_ir(
     if excel_path:
         excel_ir, excel_errors, excel_warnings = parse_excel_to_ir(
             excel_path,
-            sheet_name=sheet_name,
-            merge_duplicates=True,
+            sheet_name=sheet_name or DEFAULT_SHEET_NAME,
         )
         errors.extend(excel_errors)
         warnings.extend(excel_warnings)
     if xmind_path:
         xmind_ir, xmind_errors, xmind_warnings, _ = _parse_xmind_with_sheets(
-            xmind_path, sheet_name=sheet_name, strict_count=strict_count
+            xmind_path,
+            sheet_name=sheet_name or DEFAULT_SHEET_NAME,
+            strict_count=strict_count,
         )
         errors.extend(xmind_errors)
         warnings.extend(xmind_warnings)
@@ -2652,83 +2940,57 @@ def merge_artifacts_to_ir(
         return {}, errors, warnings
 
     if md_ir is not None:
-        errors.extend(_conflicting_trace_id_errors(md_ir["traceability"], "Markdown"))
+        errors.extend(_duplicate_trace_id_errors(md_ir["traceability"], "Markdown"))
     if excel_ir is not None:
-        errors.extend(_conflicting_trace_id_errors(excel_ir["traceability"], "Excel"))
+        errors.extend(_duplicate_trace_id_errors(excel_ir["traceability"], "Excel"))
     if xmind_ir is not None:
-        errors.extend(_conflicting_trace_id_errors(xmind_ir["traceability"], "XMind"))
+        errors.extend(_duplicate_trace_id_errors(xmind_ir["traceability"], "XMind"))
     if errors:
         return {}, errors, warnings
 
     sources = [("Markdown", md_ir), ("Excel", excel_ir), ("XMind", xmind_ir)]
     sources = [(name, ir) for name, ir in sources if ir is not None]
+    by_name = {"markdown": md_ir, "excel": excel_ir, "xmind": xmind_ir}
+    base = by_name.get(primary) or md_ir or xmind_ir or excel_ir
+    if base is None:
+        return {}, ["无法确定合并输入源。"], warnings
+    base_name = next(name for name, ir in sources if ir is base)
+    effective_primary = base_name.lower()
+    supplements = [(name, ir) for name, ir in sources if ir is not base]
+
     if require_consistency:
         for index, (left_name, left) in enumerate(sources):
             for right_name, right in sources[index + 1:]:
                 errors.extend(describe_ir_differences(
                     left, right, left_name, right_name,
-                    include_tree_fields=(left_name, right_name) == ("Markdown", "XMind"),
-                    include_design_method=(left_name, right_name) == ("Excel", "XMind"),
+                    include_tree_fields="Excel" not in (left_name, right_name),
+                    include_design_method="Markdown" not in (left_name, right_name),
                 ))
-    else:
-        for field, label in (("requirement_name", "需求名称"), ("release_date", "上线日期")):
-            values = [(name, ir["meta"].get(field)) for name, ir in sources]
-            if len({value for _name, value in values}) > 1:
-                errors.append(f"多源的{label}不一致。")
-    if errors:
-        return {}, errors, warnings
-
-    if md_ir is not None and excel_ir is not None:
-        if require_consistency:
-            errors.extend(
-                describe_ir_differences(
-                    md_ir,
-                    excel_ir,
-                    "Markdown",
-                    "Excel",
-                    include_tree_fields=False,
-                    include_design_method=False,
-                )
-            )
-        else:
-            for field, label in (
-                ("requirement_name", "需求名称"),
-                ("release_date", "上线日期"),
-            ):
-                markdown_value = md_ir["meta"].get(field)
-                excel_value = excel_ir["meta"].get(field)
-                if markdown_value != excel_value:
-                    errors.append(
-                        f"Markdown 与 Excel 的{label}不一致（Markdown={_short(markdown_value)}，"
-                        f"Excel={_short(excel_value)}），已拒绝合并。"
-                    )
+                # Markdown carries neither root note field, so a missing value
+                # there is expected rather than a drift.
+                if "Markdown" not in (left_name, right_name):
+                    errors.extend(describe_meta_notes_differences(
+                        left, right, left_name, right_name
+                    ))
         if errors:
             return {}, errors, warnings
+    elif not allow_metadata_update:
+        errors.extend(_metadata_conflict_errors(sources))
+        if errors:
+            errors.append(
+                "多源元数据不一致，已拒绝合并。请先统一各源，或在同步流程中"
+                "显式传入 --update-meta 允许以主源覆盖。"
+            )
+            return {}, errors, warnings
+    else:
+        warnings.extend(_metadata_update_warnings(base_name, base, supplements))
 
-    by_name = {"markdown": md_ir, "excel": excel_ir, "xmind": xmind_ir}
-    base = by_name.get(primary) or md_ir or xmind_ir or excel_ir
-    if base is None:
-        return {}, ["无法确定合并输入源。"], warnings
-    if len(sources) == 1:
-        return base, errors, warnings
-
-    other = next((ir for name, ir in sources if ir is not base), None)
-
-    other_cases = {case["id"]: case for case in other["cases"] if case["id"]}
-    for case in base["cases"]:
-        counterpart = other_cases.get(case["id"])
-        if counterpart is None:
-            continue
-        if primary == "markdown":
-            if not case["design_method"]:
-                case["design_method"] = counterpart["design_method"]
-        else:
-            for field in ("group", "polarity"):
-                if not case[field] and counterpart.get(field):
-                    case[field] = counterpart[field]
-            # Markdown is authoritative when it is primary: a field deleted there
-            # must stay deleted instead of being resurrected from the old Excel.
-            _fill_missing_lists(case, counterpart)
+    _backfill_from_supplements(base, effective_primary, supplements)
+    _resolve_sheet_name(
+        base,
+        supplements,
+        sheet_name if sheet_name and sheet_name != DEFAULT_SHEET_NAME else None,
+    )
 
     # 单源解析时的通用提示在合并后可能已不成立，按合并结果重算。
     stale = (
@@ -2741,10 +3003,10 @@ def merge_artifacts_to_ir(
     ]
     if missing_design:
         warnings.append(
-            "以下用例缺少 design_method，需补充后才能生成 Excel: "
+            "以下用例缺少 design_method，需补充后才能生成 Excel/XMind: "
             + "、".join(missing_design)
         )
-    if primary == "excel":
+    if effective_primary == "excel":
         missing_polarity = [
             case["id"] or "无 ID 用例" for case in base["cases"] if not case["polarity"]
         ]
@@ -2753,28 +3015,6 @@ def merge_artifacts_to_ir(
                 "以下用例缺少 polarity（Excel 不承载该字段），需补充后才能渲染 Markdown: "
                 + "、".join(missing_polarity)
             )
-
-    if primary == "markdown" and excel_ir is not None:
-        for field in ("coverage", "notes", "sheet_name"):
-            if excel_ir["meta"].get(field):
-                base["meta"][field] = excel_ir["meta"][field]
-    elif primary == "excel" and md_ir is not None:
-        for field in ("title", "requirement_name", "release_date"):
-            if md_ir["meta"].get(field):
-                base["meta"][field] = md_ir["meta"][field]
-    if xmind_ir is not None:
-        for case in base["cases"]:
-            counterpart = next((item for item in xmind_ir["cases"] if item["id"] == case["id"]), None)
-            if counterpart:
-                if not case.get("design_method"):
-                    case["design_method"] = counterpart.get("design_method", "")
-                if not case.get("group"):
-                    case["group"] = counterpart.get("group", "")
-                if not case.get("polarity"):
-                    case["polarity"] = counterpart.get("polarity", "")
-        for field in ("coverage", "notes", "sheet_name"):
-            if xmind_ir["meta"].get(field) and not base["meta"].get(field):
-                base["meta"][field] = xmind_ir["meta"][field]
 
     return base, errors, warnings
 
@@ -3219,7 +3459,7 @@ def _merged_sources(
                 )
                 if match is None:
                     continue
-                if _name in ("Markdown", "Baseline IR"):
+                if _name != "Excel":
                     found_in_non_excel_source = True
                 resolved_group = resolved_group or _text(match.get("group"))
                 resolved_polarity = resolved_polarity or _text(match.get("polarity"))
@@ -3264,6 +3504,208 @@ def _merged_sources(
     return lines
 
 
+INSPECT_CASE_FIELDS = (
+    ("title", "标题"),
+    ("module", "模块"),
+    ("group", "分组"),
+    ("design_method", "设计方法"),
+    ("type", "类型"),
+    ("priority", "优先级"),
+    ("pre_operations", "前置操作"),
+    ("test_data", "测试数据"),
+    ("steps", "测试步骤"),
+    ("expected_results", "预期结果"),
+    ("post_operations", "后置操作"),
+)
+PLACEHOLDER_TOKENS = ("[待确认]", "待补充", "TODO", "TBD")
+MAX_RECOMMENDED_STEPS = 7
+
+
+def _inspect_sort_key(name: str) -> int:
+    return {"Markdown": 0, "Excel": 1, "XMind": 2, "Baseline IR": 3}.get(name, 99)
+
+
+def _case_field_texts(case: dict[str, Any], field: str) -> list[str]:
+    value = case.get(field)
+    if isinstance(value, (list, tuple)):
+        return [_text(item) for item in value if _text(item)]
+    text = _text(value)
+    return [text] if text else []
+
+
+def _contains_placeholder_token(text: str) -> bool:
+    upper = text.upper()
+    return any(token.upper() in upper for token in PLACEHOLDER_TOKENS)
+
+
+def _merged_case_view(
+    artifacts: list[tuple[str, dict[str, Any]]]
+) -> list[dict[str, Any]]:
+    """Fill each case field from lower-priority sources, keeping higher priority."""
+    merged: dict[str, dict[str, Any]] = {}
+    order: list[str] = []
+    for _name, ir in sorted(artifacts, key=lambda item: _inspect_sort_key(item[0])):
+        for case in ir.get("cases") or []:
+            if not isinstance(case, dict):
+                continue
+            case_id = _text(case.get("id"))
+            if not case_id:
+                continue
+            if case_id not in merged:
+                merged[case_id] = dict(case)
+                order.append(case_id)
+                continue
+            target = merged[case_id]
+            for field, value in case.items():
+                if target.get(field) or not value:
+                    continue
+                target[field] = list(value) if isinstance(value, list) else value
+    return [merged[case_id] for case_id in order]
+
+
+def _search_case_lines(
+    cases: list[dict[str, Any]], query: str, prefix: str = ""
+) -> list[str]:
+    needle = query.casefold()
+    lines: list[str] = []
+    for case in cases:
+        hits = [
+            label
+            for field, label in INSPECT_CASE_FIELDS
+            if any(
+                needle in text.casefold()
+                for text in _case_field_texts(case, field)
+            )
+        ]
+        if not hits:
+            continue
+        case_id = _text(case.get("id")) or "（无 ID）"
+        lines.append(f"{prefix}{case_id} | 命中字段：{'、'.join(hits)}")
+    return lines
+
+
+def _placeholder_case_lines(
+    cases: list[dict[str, Any]], prefix: str = ""
+) -> list[str]:
+    lines: list[str] = []
+    for case in cases:
+        case_id = _text(case.get("id")) or "（无 ID）"
+        if _text(case.get("id")) in PLACEHOLDER_IDS:
+            lines.append(f"{prefix}{case_id} | 用例 ID：占位值（{case_id}）")
+        for field, label in INSPECT_CASE_FIELDS:
+            texts = _case_field_texts(case, field)
+            for index, text in enumerate(texts, start=1):
+                if not _contains_placeholder_token(text):
+                    continue
+                location = (
+                    f"{label} 第 {index} 条"
+                    if isinstance(case.get(field), (list, tuple))
+                    else label
+                )
+                lines.append(f"{prefix}{case_id} | {location}：{text}")
+    return lines
+
+
+def _health_lines(cases: list[dict[str, Any]], prefix: str = "") -> list[str]:
+    """Return non-blocking structure/balance hints, only for present problems."""
+    warnings: list[str] = []
+    seen: set[str] = set()
+
+    def add(message: str) -> None:
+        if message not in seen:
+            seen.add(message)
+            warnings.append(f"提示：{prefix}{message}")
+
+    for case in cases:
+        case_id = _text(case.get("id")) or "（无 ID）"
+        module = _text(case.get("module"))
+        group = _text(case.get("group"))
+        if group and group == module:
+            add(
+                f"模块“{module}”下存在同名分组“{group}”，"
+                "无子分组时建议留空 group 避免冗余层级。"
+            )
+        for field, label in INSPECT_CASE_FIELDS:
+            texts = _case_field_texts(case, field)
+            for text in texts:
+                token = next(
+                    (
+                        token
+                        for token in PLACEHOLDER_TOKENS
+                        if token.upper() in text.upper()
+                    ),
+                    None,
+                )
+                if token:
+                    add(f"用例 {case_id} 的 {label} 含占位词“{token}”：{text}")
+        step_count = len(_case_field_texts(case, "steps"))
+        if step_count > MAX_RECOMMENDED_STEPS:
+            add(
+                f"用例 {case_id} 的测试步骤 {step_count} 条，"
+                f"超过建议上限 {MAX_RECOMMENDED_STEPS} 条。"
+            )
+
+    total = len(cases)
+    if total >= 10:
+        for priority in ("P0", "P4"):
+            count = sum(
+                1 for case in cases if _text(case.get("priority")) == priority
+            )
+            if count * 100 >= total * 60:
+                add(
+                    f"优先级分布失衡：{priority} 占比 {count}/{total}"
+                    f"（{count * 100 // total}%），请复核优先级是否合理。"
+                )
+    return warnings
+
+
+def _inspect_extras(
+    artifacts: list[tuple[str, dict[str, Any]]],
+    merged: bool,
+    search: str | None,
+    placeholders: bool,
+) -> list[str]:
+    """Return search/placeholder hits plus health hints for the inspected data.
+
+    Health hints are always computed and printed only when present. Search and
+    placeholder listings appear only when explicitly requested. Without
+    ``--merged`` each source is evaluated on its own so per-source case counts
+    are never concatenated into a fake total.
+    """
+    if not artifacts:
+        return []
+    lines: list[str] = []
+    if merged:
+        groups = [("", _merged_case_view(artifacts))]
+    else:
+        groups = [
+            (f"[{name}] ", [case for case in ir.get("cases") or [] if isinstance(case, dict)])
+            for name, ir in artifacts
+        ]
+
+    if search:
+        hits: list[str] = []
+        for prefix, cases in groups:
+            hits.extend(_search_case_lines(cases, search, prefix))
+        if hits:
+            lines.extend(hits)
+        else:
+            lines.append(f"未找到包含“{search}”的用例。")
+
+    if placeholders:
+        found: list[str] = []
+        for prefix, cases in groups:
+            found.extend(_placeholder_case_lines(cases, prefix))
+        if found:
+            lines.extend(found)
+        else:
+            lines.append("未发现占位项。")
+
+    for prefix, cases in groups:
+        lines.extend(_health_lines(cases, prefix))
+    return lines
+
+
 def inspect_artifacts(
     markdown_path: str | Path | None = None,
     excel_path: str | Path | None = None,
@@ -3274,8 +3716,10 @@ def inspect_artifacts(
     merged: bool = False,
     list_catalog: bool = False,
     xmind_path: str | Path | None = None,
+    search: str | None = None,
+    placeholders: bool = False,
 ) -> tuple[list[str], list[str]]:
-    """Build a read-only summary of Markdown / Excel / XMind / Baseline IR artifacts."""
+    """Build a read-only summary of Markdown / XMind / Baseline IR (plus Excel)."""
     if markdown_path is None and excel_path is None and baseline_path is None and xmind_path is None:
         return [], ["必须提供 --markdown、--excel、--xmind 或 --baseline 至少一个。"]
 
@@ -3365,6 +3809,12 @@ def inspect_artifacts(
                 merged_lines.insert(1, "画布：" + "、".join(xmind_sheetnames))
             lines.extend(merged_lines)
 
+    extras = _inspect_extras(artifacts, merged, search, placeholders)
+    if extras and artifacts:
+        if lines and lines[-1]:
+            lines.append("")
+        lines.extend(extras)
+
     while lines and not lines[-1]:
         lines.pop()
     return lines, errors
@@ -3417,10 +3867,9 @@ def _cli_id_errors(ir: dict[str, Any], require_all: bool) -> list[str]:
                     f"{label}缺少用例 ID，无法重排；请先用 assign-ids 补号。"
                 )
             continue
-        if ID_INVALID_PATTERN.search(case_id):
-            errors.append(
-                f"{label}的用例 ID '{case_id}' 含非法字符（空白、逗号或方括号）。"
-            )
+        case_id_error = validate_case_id(case_id)
+        if case_id_error:
+            errors.append(f"{label}的{case_id_error}")
             continue
         if case_id in seen:
             errors.append(f"用例 ID 重复: '{case_id}'。")
@@ -3439,7 +3888,9 @@ def _cli_raw_guard(raw: Any, require_all: bool) -> list[str]:
         errors.append("meta 必须是对象。")
     elif isinstance(meta, dict) and "case_count" in meta:
         errors.append("meta 不得包含派生字段 case_count。")
-    if "schema_version" in raw and raw["schema_version"] != SCHEMA_VERSION:
+    if "schema_version" not in raw:
+        errors.append(f"schema_version 缺失，必须为字符串 \"{SCHEMA_VERSION}\"。")
+    elif raw["schema_version"] != SCHEMA_VERSION:
         errors.append(f"schema_version 仅支持字符串 \"{SCHEMA_VERSION}\"。")
 
     raw_cases = raw.get("cases")
@@ -3520,7 +3971,9 @@ def main(argv: list[str] | None = None) -> int:
     renumber.add_argument("--baseline", required=True)
     renumber.add_argument("--id-prefix")
 
-    inspect = subparsers.add_parser("inspect", help="只读打印产物摘要")
+    inspect = subparsers.add_parser(
+        "inspect", help="只读打印产物摘要（Markdown / XMind / Baseline IR，可选 Excel）"
+    )
     inspect.add_argument("--markdown")
     inspect.add_argument("--excel")
     inspect.add_argument("--xmind")
@@ -3537,6 +3990,15 @@ def main(argv: list[str] | None = None) -> int:
         "--merged",
         action="store_true",
         help="多源合并为单一摘要（Markdown > Excel > XMind > Baseline IR）",
+    )
+    inspect.add_argument(
+        "--search",
+        help="在所选源（含 --merged 的合并结果）中搜索用例字段并打印命中 ID 与字段",
+    )
+    inspect.add_argument(
+        "--placeholders",
+        action="store_true",
+        help="列出占位项（占位 ID 或含 [待确认]/待补充/TODO/TBD 的字段）",
     )
 
     cleanup = subparsers.add_parser("cleanup", help="安全清理临时 IR 文件")
@@ -3562,6 +4024,8 @@ def main(argv: list[str] | None = None) -> int:
                 trace_ids=[value for value in trace_ids if value],
                 merged=args.merged,
                 list_catalog=args.list,
+                search=args.search,
+                placeholders=args.placeholders,
             )
             for line in lines:
                 print(line)
