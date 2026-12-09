@@ -123,8 +123,18 @@ def validate_bundle(
                     markdown_ir,
                     "基线 IR",
                     "Markdown",
-                    include_design_method=False,
+                    include_design_method=True,
+                    skip_empty_markdown_design_method=True,
                     compare_case_order=False,
+                )
+            )
+            errors.extend(
+                describe_meta_notes_differences(
+                    baseline,
+                    markdown_ir,
+                    "基线 IR",
+                    "Markdown",
+                    skip_empty_markdown=True,
                 )
             )
         if excel_ir and not (coverage_only and excel_errors):
@@ -167,7 +177,17 @@ def validate_bundle(
                 "Markdown",
                 "Excel",
                 include_tree_fields=False,
-                include_design_method=False,
+                include_design_method=True,
+                skip_empty_markdown_design_method=True,
+            )
+        )
+        errors.extend(
+            describe_meta_notes_differences(
+                markdown_ir,
+                excel_ir,
+                "Markdown",
+                "Excel",
+                skip_empty_markdown=True,
             )
         )
 
@@ -176,8 +196,19 @@ def validate_bundle(
     ):
         errors.extend(describe_ir_differences(
             markdown_ir, xmind_ir, "Markdown", "XMind",
-            include_tree_fields=True, include_design_method=False,
+            include_tree_fields=True,
+            include_design_method=True,
+            skip_empty_markdown_design_method=True,
         ))
+        errors.extend(
+            describe_meta_notes_differences(
+                markdown_ir,
+                xmind_ir,
+                "Markdown",
+                "XMind",
+                skip_empty_markdown=True,
+            )
+        )
     if excel_ir and xmind_ir and not (coverage_only and (excel_errors or xmind_errors)):
         errors.extend(describe_ir_differences(
             excel_ir, xmind_ir, "Excel", "XMind",

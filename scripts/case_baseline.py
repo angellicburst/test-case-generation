@@ -32,6 +32,7 @@ from validation_utils import (
     ALLOWED_PRIORITIES,
     FileLockedError,
     configure_utf8_stdio,
+    escape_md_table_cell,
     is_valid_date_or_placeholder,
     normalize_list_items,
     split_md_table_row,
@@ -42,6 +43,7 @@ SCHEMA_VERSION = "2.0"
 REQUIREMENTS_FILE = Path(__file__).resolve().parents[1] / "requirements.txt"
 DEFAULT_SHEET_NAME = "测试用例"
 RESERVED_SHEET_NAMES = ("生成说明", "需求追溯", "待确认项")
+RESERVED_MODULE_NAMES = ("待确认项", "用例目录", "需求追溯")
 SHEET_NAME_INVALID_PATTERN = re.compile(r"[:\\/?*\[\]\r\n]")
 PLACEHOLDER_IDS = {"", "TC-NEW", "NEW"}
 ID_INVALID_PATTERN = re.compile(r"[\s,\[\]，]")
@@ -49,19 +51,17 @@ CASE_ID_PREFIX_PATTERN = re.compile(r"^TC-[A-Z0-9]{2,8}\Z", re.ASCII)
 CASE_ID_PATTERN = re.compile(r"^(TC-[A-Z0-9]{2,8})-(\d{3,})\Z", re.ASCII)
 TITLE_PATTERN = re.compile(r"^测试用例\s*-\s*(.+?)\s*-\s*\[(.+)\]\s*$")
 EXCEL_TITLE_MODULE_PATTERN = re.compile(r"^\[([^\]\r\n]+)\] ([^\r\n]+)$")
-COUNT_PATTERN = re.compile(r"^>\s*用例数量[:：]\s*用例\s*(\d+)\s*条\s*$")
-CASE_LINE_PATTERN = re.compile(r"^(\s*)- \[ \] \[([^\]\r\n]+)\] (正向|反向)-(.+)-(P[0-4])\s*$")
-UNPREFIXED_CASE_LINE_PATTERN = re.compile(r"^(\s*)- \[ \] (正向|反向)-(.+)-(P[0-4])\s*$")
 CASE_TYPE_ORDER = {name: index for index, name in enumerate(ALLOWED_CASE_TYPES)}
 CASE_ID_IN_TITLE_PATTERN = re.compile(
     r"(?<![A-Za-z0-9])TC(?:-[A-Za-z0-9]+)*-\d+(?![A-Za-z0-9])",
     re.IGNORECASE | re.ASCII,
 )
 TITLE_LEADING_BRACKET_PATTERN = re.compile(r"^\[[^\]\r\n]+\]")
-REF_LINE_PATTERN = re.compile(r"^\s*> (?:\[([^\[\]]+)\])?\s*追溯[:：]\s*(.+?)\s*$")
-FIELD_PATTERN = re.compile(r"^- (前置操作|测试数据|测试步骤|预期结果|后置操作)$")
+MD_CATALOG_HEADERS = ("用例 ID", "模块", "用例标题", "优先级", "类型", "正反向")
+MD_STATS_PATTERN = re.compile(r"^>\s*共\s*(\d+)\s*条用例.*$")
+MD_PREAMBLE_FIELD_PATTERN = re.compile(r"^\*\*(覆盖范围|补充说明)\*\*[:：]?(.*)$")
+MD_CARD_FIELD_PATTERN = re.compile(r"^\*\*([^\r\n*]+)\*\*([:：]?)(.*)$")
 ITEM_PATTERN = re.compile(r"^(?:[-*+]|\d+\.)\s+(.*)$")
-NODE_PATTERN = re.compile(r"^- \[ \] (.+)$")
 TOKEN_PATTERN = re.compile(r"^:?-{3,}:?$")
 
 FIELD_ORDER = ("前置操作", "测试数据", "测试步骤", "预期结果", "后置操作")
@@ -434,6 +434,11 @@ def validate_baseline(
                 errors.append(f"{label}（{case_id}）的 module 不得包含换行。")
             if "]" in case["module"]:
                 errors.append(f"{label}（{case_id}）的 module 不得包含“]”。")
+            if case["module"] in RESERVED_MODULE_NAMES:
+                errors.append(
+                    f"{label}（{case_id or '无 ID'}）的 module 不能使用保留小节名"
+                    f"“{case['module']}”（保留名：{'、'.join(RESERVED_MODULE_NAMES)}）。"
+                )
             if case["module"] in ALLOWED_CASE_TYPES:
                 errors.append(
                     f"{label}（{case_id or '无 ID'}）的 module 不能使用测试类型名"
@@ -633,16 +638,22 @@ def describe_meta_notes_differences(
     other: Any,
     base_label: str = "Markdown",
     other_label: str = "Excel",
+    skip_empty_markdown: bool = False,
 ) -> list[str]:
     """Compare root notes (coverage/notes), which ``describe_ir_differences`` skips."""
     if not isinstance(base, dict) or not isinstance(other, dict):
         return []
     base_meta = normalize_meta(base.get("meta"))
     other_meta = normalize_meta(other.get("meta"))
+    is_markdown_side = "Markdown" in (base_label, other_label)
     errors: list[str] = []
     for field, label in META_NOTE_FIELDS:
         base_value = base_meta[field]
         other_value = other_meta[field]
+        if skip_empty_markdown and is_markdown_side:
+            md_value = base_value if base_label == "Markdown" else other_value
+            if not md_value:
+                continue
         if base_value != other_value:
             errors.append(
                 f"根备注{label}不一致：{base_label}={_short(base_value)}，"
@@ -675,12 +686,15 @@ def describe_ir_differences(
     include_tree_fields: bool = True,
     include_design_method: bool = True,
     compare_case_order: bool = True,
+    skip_empty_markdown_design_method: bool = False,
 ) -> list[str]:
     """Compare requirement name/release date metadata, cases (including module),
     and traceability entries.
 
-    ``include_design_method=False`` is used when one side is Markdown, which
-    carries no design method, so the absence is not a real difference.
+    When ``skip_empty_markdown_design_method=True``, an empty ``design_method`` on
+    the Markdown side (when optional ``design_method`` is omitted in Markdown)
+    does not trigger a mismatch against Excel/XMind/IR, while a non-empty value
+    is still compared strictly.
     """
     base_ir = normalize_baseline(base)
     other_ir = normalize_baseline(other)
@@ -716,12 +730,20 @@ def describe_ir_differences(
     fields = CASE_COMPARE_FIELDS + (TREE_COMPARE_FIELDS if include_tree_fields else ())
     if not include_design_method:
         fields = tuple(field for field in fields if field != "design_method")
+    skip_md_empty_dm = skip_empty_markdown_design_method and "Markdown" in (
+        base_label,
+        other_label,
+    )
     other_cases = {case["id"]: case for case in other_ir["cases"]}
     for case in base_ir["cases"]:
         counterpart = other_cases.get(case["id"])
         if counterpart is None:
             continue
         for field in fields:
+            if field == "design_method" and skip_md_empty_dm:
+                md_val = case[field] if base_label == "Markdown" else counterpart[field]
+                if not md_val:
+                    continue
             if case[field] != counterpart[field]:
                 errors.append(
                     f"用例 {case['id']} 的 {field} 不一致："
@@ -1085,99 +1107,6 @@ def _indent_of(line: str) -> int:
     return len(line) - len(line.lstrip(" "))
 
 
-def _parse_fields(
-    lines: list[str],
-    start_line_no: int,
-    case_indent: int,
-    errors: list[str],
-    warnings: list[str],
-) -> dict[str, list[str]]:
-    fields: dict[str, list[str]] = {}
-    order: list[str] = []
-    current: str | None = None
-    field_indent = case_indent + 2
-
-    for offset, raw_line in enumerate(lines):
-        if not raw_line.strip():
-            continue
-        line_no = start_line_no + offset
-        indent = _indent_of(raw_line)
-        stripped = raw_line.strip()
-
-        if indent == field_indent:
-            match = FIELD_PATTERN.match(stripped)
-            if match:
-                name = match.group(1)
-                if name in fields:
-                    errors.append(f"第 {line_no} 行：字段“{name}”重复出现。")
-                    current = None
-                    continue
-                index = FIELD_ORDER.index(name)
-                if order and index <= FIELD_ORDER.index(order[-1]):
-                    errors.append(
-                        f"第 {line_no} 行：字段“{name}”顺序错误，"
-                        f"必须依次为 {' → '.join(FIELD_ORDER)}。"
-                    )
-                fields[name] = []
-                order.append(name)
-                current = name
-                continue
-            if stripped.startswith("- "):
-                name = stripped[2:].strip()
-                if name in UNSUPPORTED_FIELDS:
-                    errors.append(
-                        f"第 {line_no} 行：不支持字段“{name}”，"
-                        "请改用 前置操作/测试步骤/预期结果/后置操作。"
-                    )
-                else:
-                    errors.append(f"第 {line_no} 行：未知的直接子字段“{name}”。")
-                current = None
-                continue
-            errors.append(f"第 {line_no} 行：用例字段必须使用“- 字段名”格式。")
-            current = None
-            continue
-
-        if indent < field_indent:
-            errors.append(f"第 {line_no} 行：用例字段缩进不足（应为 {field_indent} 个空格）。")
-            continue
-
-        if current is None:
-            errors.append(f"第 {line_no} 行：列表项之前缺少字段标题。")
-            continue
-
-        item = ITEM_PATTERN.match(stripped)
-        if item and indent == field_indent + 2:
-            fields[current].append(item.group(1).strip())
-            continue
-        if field_indent < indent < field_indent + 2:
-            errors.append(
-                f"第 {line_no} 行：字段“{current}”下的内容缩进不足（列表项应为 "
-                f"{field_indent + 2} 个空格，续行至少为 {field_indent + 4} 个空格）。"
-            )
-            continue
-        if indent == field_indent + 3 and item:
-            errors.append(
-                f"第 {line_no} 行：字段“{current}”下的列表项缩进错误（直接列表项应为 "
-                f"{field_indent + 2} 个空格，嵌套子项至少为 {field_indent + 4} 个空格）。"
-            )
-            continue
-
-        continuation = re.sub(r"^[>\-*]\s*", "", stripped).strip()
-        if not continuation:
-            continue
-        if fields[current]:
-            fields[current][-1] = fields[current][-1] + "；" + continuation
-            warnings.append(
-                f"第 {line_no} 行：缩进续行已合并到上一条列表项：{continuation}"
-            )
-        else:
-            errors.append(
-                f"第 {line_no} 行：字段“{current}”的首个列表项之前出现续行，无法合并：{continuation}"
-            )
-
-    return fields
-
-
 def _parse_covered_table(
     rows: list[list[str]], errors: list[str]
 ) -> list[dict[str, Any]]:
@@ -1239,97 +1168,411 @@ def _parse_pending_table(rows: list[list[str]], errors: list[str]) -> list[dict[
     return entries
 
 
-def _parse_traceability_section(
-    lines: list[str], errors: list[str], require_covered_table: bool = True
-) -> list[dict[str, Any]]:
-    entries: list[dict[str, Any]] = []
-    section: str | None = None
-    awaiting_table: str | None = None
-    saw_covered_table = False
-    index = 0
-    while index < len(lines):
-        raw = lines[index]
-        if not raw.strip():
-            index += 1
-            continue
-        if raw.startswith("### "):
-            name = raw[4:].strip()
-            if awaiting_table is not None:
-                errors.append(f"“### {awaiting_table}”标题后缺少表格。")
-                awaiting_table = None
-            if name == "需求追溯表":
-                section = "covered"
-                awaiting_table = name
-            elif name == "待确认项":
-                section = "pending"
-                awaiting_table = name
-            else:
-                errors.append(f"需求追溯小节出现未知三级标题“{name}”。")
-                section = None
-            index += 1
-            continue
-        if raw.startswith("#"):
-            errors.append("需求追溯小节不得出现二级及以上标题。")
-            index += 1
-            continue
-        if not raw.strip().startswith("|"):
-            errors.append(f"需求追溯小节存在表外内容：{raw.strip()[:30]}")
-            index += 1
-            continue
+def format_markdown_stats_line(
+    cases: list[dict[str, Any]], pending_count: int = 0
+) -> str:
+    """Build the overview blockquote summary line for card Markdown."""
+    if not cases and pending_count <= 0:
+        return "> 共 0 条用例（0 个模块）"
+    modules = {
+        str(case.get("module") or "").strip()
+        for case in cases
+        if str(case.get("module") or "").strip()
+    }
+    prio_counts = Counter(str(case.get("priority") or "").strip() for case in cases)
+    prio_parts = [
+        f"{prio} {prio_counts[prio]}"
+        for prio in ALLOWED_PRIORITIES
+        if prio_counts.get(prio, 0) > 0
+    ]
+    pol_counts = Counter(str(case.get("polarity") or "").strip() for case in cases)
+    pol_parts = [
+        f"{pol} {pol_counts[pol]}"
+        for pol in ALLOWED_POLARITIES
+        if pol_counts.get(pol, 0) > 0
+    ]
+    segments = [f"> 共 {len(cases)} 条用例（{len(modules)} 个模块）"]
+    if prio_parts:
+        segments.append(" · ".join(prio_parts))
+    if pol_parts:
+        segments.append(" · ".join(pol_parts))
+    if pending_count > 0:
+        segments.append(f"待确认 {pending_count} 项")
+    return " ｜ ".join(segments)
 
-        table_lines: list[str] = []
-        while index < len(lines) and lines[index].strip().startswith("|"):
-            table_lines.append(lines[index])
-            index += 1
-        awaiting_table = None
-        if section is None:
-            errors.append("需求追溯表格之前缺少 ### 需求追溯表 或 ### 待确认项 标题。")
-            continue
-        if section == "covered":
-            saw_covered_table = True
 
-        rows = [split_md_table_row(line) for line in table_lines]
-        expected = COVERED_HEADERS if section == "covered" else PENDING_HEADERS
-        if len(rows) < 2:
-            errors.append("需求追溯表格必须包含表头与分隔行。")
-            continue
-        if tuple(rows[0]) != expected:
-            errors.append(f"需求追溯表头必须为：{' | '.join(expected)}。")
-            continue
-        if len(rows[1]) != len(expected) or not all(
-            TOKEN_PATTERN.match(cell) for cell in rows[1]
-        ):
-            errors.append("需求追溯表格缺少标准分隔行。")
-            continue
-        before = len(entries)
-        errors_before = len(errors)
-        if section == "covered":
-            entries.extend(_parse_covered_table(rows[2:], errors))
+def build_markdown_catalog_rows(cases: list[dict[str, Any]]) -> list[list[str]]:
+    """Build unescaped catalog table rows corresponding to ``cases``."""
+    rows: list[list[str]] = []
+    for case in cases:
+        module = _text(case.get("module"))
+        group = _text(case.get("group"))
+        module_col = f"{module} / {group}" if group else module
+        rows.append(
+            [
+                _text(case.get("id")),
+                module_col,
+                _text(case.get("title")),
+                _text(case.get("priority")),
+                _text(case.get("type")),
+                _text(case.get("polarity")),
+            ]
+        )
+    return rows
+
+
+CARD_ID_TOKEN_PATTERN = re.compile(r"^TC-[A-Za-z0-9-]+$", re.IGNORECASE)
+CARD_ANY_HEADING_PATTERN = re.compile(r"^(#{1,6})(?:[ \t]+(.*))?$")
+
+
+def _looks_like_card_id_token(token: str) -> bool:
+    return bool(
+        CASE_ID_PATTERN.match(token)
+        or token in ("TC-NEW", "NEW")
+        or CARD_ID_TOKEN_PATTERN.match(token)
+    )
+
+
+def _split_card_heading(
+    raw_line: str,
+    line_no: int,
+    hashes: str,
+    allow_unassigned_ids: bool,
+    errors: list[str],
+) -> tuple[str, str]:
+    raw_no_eol = raw_line.rstrip("\r\n")
+    match = re.match(r"^(#{3,4})([ \t]+)(.*)$", raw_no_eol)
+    if not match:
+        errors.append(f"第 {line_no} 行：卡片标题格式错误（{hashes} 后须有空格与标题）。")
+        return "", ""
+    rest = match.group(3)
+    if not rest.strip():
+        errors.append(f"第 {line_no} 行：用例标题不能为空。")
+        return "", ""
+
+    stripped_rest = rest.strip()
+    bracket_match = re.match(r"^\[([^\]\r\n]+)\](.*)$", stripped_rest)
+    if bracket_match:
+        inner = bracket_match.group(1).strip()
+        if _looks_like_card_id_token(inner) or inner in ALLOWED_CASE_TYPES:
+            errors.append(
+                f"第 {line_no} 行：卡片标题不得使用方括号“[{inner}]”，请写成“{hashes} {{ID}} {{标题}}”。"
+            )
+            after = bracket_match.group(2).strip()
+            return (inner if _looks_like_card_id_token(inner) else ""), after
+
+    parts = stripped_rest.split(None, 1)
+    first_tok = parts[0]
+    if _looks_like_card_id_token(first_tok):
+        case_id = first_tok
+        if len(parts) == 1:
+            errors.append(f"第 {line_no} 行：用例标题缺少标题正文。")
+            case_title = ""
         else:
-            entries.extend(_parse_pending_table(rows[2:], errors))
-        if len(entries) == before and len(errors) == errors_before:
-            label = "需求追溯表" if section == "covered" else "待确认项"
-            errors.append(f"{label}表格不得为空。")
-    if awaiting_table is not None:
-        errors.append(f"“### {awaiting_table}”标题后缺少表格。")
-    if require_covered_table and not saw_covered_table:
-        errors.append("需求追溯小节缺少 ### 需求追溯表 表格。")
-    return entries
+            split_match = re.match(r"^[ \t]*\S+[ \t](.*)$", rest)
+            raw_title = split_match.group(1) if split_match else parts[1]
+            if raw_title != raw_title.strip():
+                errors.append(f"第 {line_no} 行：用例标题不得包含首尾空白。")
+            case_title = raw_title.strip()
+        if case_id in ("TC-NEW", "NEW") and not allow_unassigned_ids:
+            errors.append(
+                f"第 {line_no} 行：标题存在占位用例 ID '{case_id}'，请先执行 --assign-ids。"
+            )
+    else:
+        case_id = ""
+        if rest != stripped_rest:
+            errors.append(f"第 {line_no} 行：用例标题不得包含首尾空白。")
+        case_title = stripped_rest
+        if not allow_unassigned_ids:
+            errors.append(
+                f"第 {line_no} 行：用例标题缺少用例 ID（如需先补号请使用 --assign-ids）。"
+            )
+
+    if case_title:
+        title_hit = CASE_ID_IN_TITLE_PATTERN.search(case_title)
+        if title_hit:
+            errors.append(
+                f"第 {line_no} 行：用例标题不得包含用例 ID '{title_hit.group(0)}'，"
+                "请移至标题行首或先移除。"
+            )
+    return case_id, case_title
 
 
-def _skip_indented_block(
-    tree_lines: list[str], start_index: int, parent_indent: int
-) -> int:
-    end = start_index + 1
-    while end < len(tree_lines):
-        candidate = tree_lines[end]
-        if not candidate.strip():
-            end += 1
+def _parse_card_attr_line(
+    raw_line: str,
+    line_no: int,
+    errors: list[str],
+) -> tuple[str, str, str, str, list[str]]:
+    stripped = raw_line.strip()
+    if not stripped.startswith(">"):
+        errors.append(
+            f"第 {line_no} 行：用例标题下首个非空行必须是属性行“> 优先级 · 类型 · 正反向[ · 设计方法] · 追溯: TRACE-ID”。"
+        )
+        return "", "", "", "", []
+
+    body = stripped[1:].strip()
+    if not body:
+        errors.append(f"第 {line_no} 行：用例属性行不能为空。")
+        return "", "", "", "", []
+
+    tokens = [token.strip() for token in re.split(r"\s*·\s*|\s+[|｜]\s+", body) if token.strip()]
+    priority = ""
+    case_type = ""
+    polarity = ""
+    design_method = ""
+    refs: list[str] = []
+    saw_trace = False
+
+    for token in tokens:
+        trace_match = re.match(r"^(?:追溯|trace)\s*[:：]\s*(.*)$", token, re.IGNORECASE)
+        if trace_match:
+            if saw_trace:
+                errors.append(f"第 {line_no} 行：属性行中的追溯标记重复出现。")
+                continue
+            saw_trace = True
+            trace_payload = trace_match.group(1).strip()
+            if not trace_payload:
+                errors.append(f"第 {line_no} 行：属性行中的追溯 ID 不能为空。")
+                continue
+            refs, ref_errors = parse_trace_id_list(trace_payload)
+            errors.extend(f"第 {line_no} 行：{message}" for message in ref_errors)
             continue
-        if _indent_of(candidate) > parent_indent:
-            end += 1
+        if re.match(r"^P[0-4]$", token):
+            if priority:
+                errors.append(f"第 {line_no} 行：属性行中的优先级重复出现。")
+            else:
+                priority = token
             continue
+        if re.match(r"^p[0-4]$", token):
+            errors.append(f"第 {line_no} 行：优先级必须为大写 P0..P4（实际为“{token}”）。")
+            if not priority:
+                priority = token.upper()
+            continue
+        if token in ALLOWED_CASE_TYPES:
+            if case_type:
+                errors.append(f"第 {line_no} 行：属性行中的测试类型重复出现。")
+            else:
+                case_type = token
+            continue
+        if token in ALLOWED_POLARITIES:
+            if polarity:
+                errors.append(f"第 {line_no} 行：属性行中的正反向标记重复出现。")
+            else:
+                polarity = token
+            continue
+        if token in ALLOWED_DESIGN_METHODS:
+            if design_method:
+                errors.append(f"第 {line_no} 行：属性行中的设计方法重复出现。")
+            else:
+                design_method = token
+            continue
+        errors.append(
+            f"第 {line_no} 行：属性行包含无法识别的标记“{token}”"
+            "（合法格式：> P0..P4 · 测试类型 · 正向/反向[ · 设计方法] · 追溯: TRACE-ID）。"
+        )
+
+    if not priority:
+        errors.append(f"第 {line_no} 行：属性行缺少优先级（P0..P4）。")
+    if not case_type:
+        errors.append(f"第 {line_no} 行：属性行缺少测试类型。")
+    if not polarity:
+        errors.append(f"第 {line_no} 行：属性行缺少正反向标记（正向/反向）。")
+    if not saw_trace:
+        errors.append(f"第 {line_no} 行：属性行缺少“追溯: TRACE-ID”。")
+
+    return case_type, polarity, priority, design_method, refs
+
+
+def _parse_card_fields(
+    lines: list[str],
+    start_line_no: int,
+    errors: list[str],
+    warnings: list[str],
+) -> dict[str, list[str]]:
+    fields: dict[str, list[str]] = {}
+    order: list[str] = []
+    current: str | None = None
+
+    for offset, raw_line in enumerate(lines):
+        if not raw_line.strip():
+            continue
+        line_no = start_line_no + offset
+        indent = _indent_of(raw_line)
+        stripped = raw_line.strip()
+
+        if indent == 0:
+            field_match = MD_CARD_FIELD_PATTERN.match(stripped)
+            if field_match:
+                name = field_match.group(1).strip()
+                colon = field_match.group(2)
+                rest = field_match.group(3).strip()
+                if rest:
+                    errors.append(
+                        f"第 {line_no} 行：字段“{name}”正文须从下一行列表开始，不得写在同一行。"
+                    )
+                elif colon and name in FIELD_ORDER:
+                    errors.append(
+                        f"第 {line_no} 行：字段标题“**{name}**{colon}”不得带冒号，请写成 `**{name}**`。"
+                    )
+                if name in FIELD_ORDER:
+                    if name in fields:
+                        errors.append(f"第 {line_no} 行：字段“{name}”重复出现。")
+                        current = None
+                        continue
+                    index = FIELD_ORDER.index(name)
+                    if order and index <= FIELD_ORDER.index(order[-1]):
+                        errors.append(
+                            f"第 {line_no} 行：字段“{name}”顺序错误，"
+                            f"必须依次为 {' → '.join(FIELD_ORDER)}。"
+                        )
+                    fields[name] = []
+                    order.append(name)
+                    current = name
+                    continue
+                if name in UNSUPPORTED_FIELDS:
+                    errors.append(
+                        f"第 {line_no} 行：不支持字段“{name}”，"
+                        "请改用 前置操作/测试步骤/预期结果/后置操作。"
+                    )
+                else:
+                    errors.append(
+                        f"第 {line_no} 行：未知字段“{name}”（仅支持：{'、'.join(FIELD_ORDER)}）。"
+                    )
+                current = None
+                continue
+
+        if current is None:
+            errors.append(f"第 {line_no} 行：字段列表之前出现无效内容：{stripped[:30]}")
+            continue
+
+        item = ITEM_PATTERN.match(stripped)
+        if indent == 0:
+            if item:
+                fields[current].append(item.group(1).strip())
+                continue
+            if fields[current]:
+                errors.append(
+                    f"第 {line_no} 行：字段“{current}”下的列表项必须以 `- ` 或 `1. ` 开头（续行请缩进至少 2 个空格）。"
+                )
+            else:
+                errors.append(
+                    f"第 {line_no} 行：字段“{current}”的首个列表项之前出现续行，无法合并：{stripped}"
+                )
+            continue
+
+        if indent < 2:
+            errors.append(
+                f"第 {line_no} 行：字段“{current}”下的内容缩进不足（列表项应为 0 缩进，续行至少缩进 2 个空格）。"
+            )
+            continue
+
+        continuation = re.sub(r"^[>\-*]\s*", "", stripped).strip()
+        if not continuation:
+            continue
+        if fields[current]:
+            fields[current][-1] = fields[current][-1] + "；" + continuation
+            warnings.append(
+                f"第 {line_no} 行：缩进续行已合并到上一条列表项：{continuation}"
+            )
+        else:
+            errors.append(
+                f"第 {line_no} 行：字段“{current}”的首个列表项之前出现续行，无法合并：{continuation}"
+            )
+
+    return fields
+
+
+def _parse_card_single_table_section(
+    section_label: str,
+    section_lines: list[str],
+    expected_headers: tuple[str, ...],
+    errors: list[str],
+    *,
+    allow_empty_rows: bool = False,
+) -> list[list[str]]:
+    table_lines: list[str] = []
+    for raw in section_lines:
+        stripped = raw.strip()
+        if not stripped:
+            continue
+        if stripped.startswith("#"):
+            errors.append(f"“## {section_label}”小节不得包含子标题：{stripped[:30]}")
+            continue
+        if not stripped.startswith("|"):
+            errors.append(f"“## {section_label}”小节存在表外内容：{stripped[:30]}")
+            continue
+        table_lines.append(raw)
+
+    if table_lines:
+        non_empty_lines = [line.strip() for line in section_lines if line.strip()]
+        if all(line.startswith("|") for line in non_empty_lines):
+            in_table = False
+            ended_table = False
+            for line in section_lines:
+                s = line.strip()
+                if s.startswith("|"):
+                    if ended_table:
+                        errors.append(f"“## {section_label}”小节只能包含一个表格。")
+                        return []
+                    in_table = True
+                elif not s and in_table:
+                    ended_table = True
+
+    if not table_lines:
+        errors.append(f"“## {section_label}”小节缺少表格。")
+        return []
+
+    rows = [split_md_table_row(line) for line in table_lines]
+    if len(rows) < 2:
+        errors.append(f"“## {section_label}”表格必须包含表头与分隔行。")
+        return []
+    if tuple(rows[0]) != expected_headers:
+        errors.append(
+            f"“## {section_label}”表头必须为：{' | '.join(expected_headers)}。"
+        )
+        return []
+    if len(rows[1]) != len(expected_headers) or not all(
+        TOKEN_PATTERN.match(cell) for cell in rows[1]
+    ):
+        errors.append(f"“## {section_label}”表格缺少标准分隔行。")
+        return []
+
+    data_rows = [row for row in rows[2:] if any(cell.strip() for cell in row)]
+    if not data_rows and not allow_empty_rows:
+        errors.append(f"“## {section_label}”表格不得为空。")
+    return data_rows
+
+
+def _is_card_h3_ungrouped_case(
+    heading_text: str, module_lines: list[str], heading_idx: int
+) -> bool:
+    for lookahead in range(heading_idx + 1, len(module_lines)):
+        stripped = module_lines[lookahead].strip()
+        if not stripped:
+            continue
+        if stripped.startswith("####"):
+            return False
+        if stripped.startswith(">") or stripped.startswith("**"):
+            return True
+        if stripped.startswith("###") or stripped.startswith("##"):
+            break
         break
+    parts = heading_text.strip().split(None, 1)
+    if not parts:
+        return False
+    first_tok = parts[0]
+    if first_tok.startswith("["):
+        return True
+    return _looks_like_card_id_token(first_tok)
+
+
+def _find_card_block_end(module_lines: list[str], start_idx: int) -> int:
+    end = start_idx + 1
+    while end < len(module_lines):
+        line = module_lines[end]
+        if _indent_of(line) == 0 and line.lstrip().startswith("#"):
+            break
+        end += 1
     return end
 
 
@@ -1340,47 +1583,22 @@ def parse_markdown_text(
     *,
     require_non_empty_cases: bool = False,
 ) -> tuple[dict[str, Any], list[str], list[str]]:
-    """Parse Markdown document text into the merged IR."""
+    """Parse card-style Markdown document text into the merged IR."""
     lines = text.splitlines()
-    separators = [i for i, line in enumerate(lines) if re.match(r"^##\s+需求追溯\s*$", line)]
     errors: list[str] = []
     warnings: list[str] = []
-    if not separators:
-        errors.append("缺少唯一的 ## 需求追溯 小节。")
-        tree_lines = lines
-        trace_lines: list[str] = []
-    elif len(separators) > 1:
-        errors.append("文档中出现多个 ## 需求追溯 小节，必须唯一。")
-        tree_lines = lines[: separators[0]]
-        trace_lines = lines[separators[0] + 1 :]
-    else:
-        tree_lines = lines[: separators[0]]
-        trace_lines = lines[separators[0] + 1 :]
 
     first_non_empty_idx = next(
-        (index for index, line in enumerate(tree_lines) if line.strip()), None
+        (index for index, line in enumerate(lines) if line.strip()), None
     )
     title_idx = next(
         (
             index
-            for index, line in enumerate(tree_lines)
-            if (title_match := re.match(r"^#\s+(.+?)\s*$", line))
-            and title_match.group(1).strip()
+            for index, line in enumerate(lines)
+            if re.match(r"^#(?!#)(?:[ \t]+.*|[ \t]*)$", line)
         ),
         None,
     )
-    first_body_idx = next(
-        (
-            index
-            for index, line in enumerate(tree_lines)
-            if re.match(r"^- \[ \] .+", line)
-            and _indent_of(line) == 0
-        ),
-        None,
-    )
-    declared_count_indices = [
-        index for index, line in enumerate(tree_lines) if COUNT_PATTERN.match(line.strip())
-    ]
     if (
         title_idx is not None
         and first_non_empty_idx is not None
@@ -1389,304 +1607,354 @@ def parse_markdown_text(
         errors.append(
             f"第 {title_idx + 1} 行：一级标题必须位于文档首行（首个非空行）。"
         )
-    for count_idx in declared_count_indices:
-        if (title_idx is not None and count_idx < title_idx) or (
-            first_body_idx is not None and count_idx > first_body_idx
-        ):
-            errors.append(
-                f"第 {count_idx + 1} 行：用例数量声明必须位于一级标题之后、首个模块节点之前。"
-            )
 
     title = ""
-    for raw in tree_lines:
-        match = re.match(r"^#\s+(.+?)\s*$", raw)
-        if match:
-            title = match.group(1)
-            break
-    if not title:
+    has_h1_heading = title_idx is not None
+    if title_idx is not None:
+        m = re.match(r"^#(?!#)(?:[ \t]+(.*)|[ \t]*)$", lines[title_idx])
+        title = (m.group(1) or "").strip() if m else ""
+    if not has_h1_heading:
         errors.append("文档首行必须为一级标题“# 测试用例 - {日期} - [{需求名称}]”。")
+
     meta = normalize_meta({})
     title_match = TITLE_PATTERN.match(title) if title else None
     if title_match:
         meta["release_date"] = title_match.group(1).strip()
         meta["requirement_name"] = title_match.group(2).strip()
         meta["title"] = title
-    elif title:
+    elif has_h1_heading:
         errors.append("一级标题必须为“测试用例 - {日期} - [{需求名称}]”格式。")
         meta["title"] = title
         meta["requirement_name"] = title
 
-    declared_counts = [
-        int(COUNT_PATTERN.match(tree_lines[index].strip()).group(1))
-        for index in declared_count_indices
+    body_start_idx = (title_idx + 1) if title_idx is not None else 0
+    if title_idx is not None and first_non_empty_idx is not None and first_non_empty_idx < title_idx:
+        for idx in range(first_non_empty_idx, title_idx):
+            stripped = lines[idx].strip()
+            if stripped:
+                errors.append(f"第 {idx + 1} 行：一级标题之前不得出现内容：{stripped[:30]}")
+
+    sections: list[tuple[str, int, list[str]]] = []
+    preamble_lines: list[tuple[int, str]] = []
+    current_section: tuple[str, int, list[str]] | None = None
+    for idx in range(body_start_idx, len(lines)):
+        raw = lines[idx]
+        line_no = idx + 1
+        h2_match = re.match(r"^##(?!#)(?:[ \t]+(.*))?$", raw.rstrip("\r\n"))
+        if h2_match:
+            sec_name = (h2_match.group(1) or "").strip()
+            if current_section is not None:
+                sections.append(current_section)
+            current_section = (sec_name, line_no, [])
+            continue
+        if current_section is None:
+            preamble_lines.append((line_no, raw))
+        else:
+            current_section[2].append(raw)
+    if current_section is not None:
+        sections.append(current_section)
+
+    stats_lines: list[tuple[int, str]] = []
+    note_lines: dict[str, list[str]] = {}
+    seen_note_keys: set[str] = set()
+    active_note_key: str | None = None
+    for line_no, raw in preamble_lines:
+        stripped = raw.strip()
+        if _indent_of(raw) == 0 and re.match(r"^#(?!#)", raw.rstrip("\r\n")):
+            errors.append(f"第 {line_no} 行：前言区不得重复出现一级标题。")
+            active_note_key = None
+            continue
+        if MD_STATS_PATTERN.match(stripped):
+            stats_lines.append((line_no, stripped))
+            active_note_key = None
+            continue
+        note_match = MD_PREAMBLE_FIELD_PATTERN.match(stripped)
+        if note_match:
+            label = note_match.group(1)
+            key = "coverage" if label == "覆盖范围" else "notes"
+            if key in seen_note_keys:
+                errors.append(f"第 {line_no} 行：**{label}** 重复出现。")
+                active_note_key = None
+                continue
+            seen_note_keys.add(key)
+            active_note_key = key
+            rest = note_match.group(2).strip()
+            note_lines[key] = [rest] if rest else []
+            continue
+        if active_note_key is not None:
+            note_lines[active_note_key].append(raw.rstrip("\r\n"))
+            continue
+        if not stripped:
+            continue
+        errors.append(
+            f"第 {line_no} 行：前言区出现无法识别的内容“{stripped[:30]}”"
+            "（前言区仅允许统计概览行、**覆盖范围** 与 **补充说明**）。"
+        )
+
+    for key in seen_note_keys:
+        label = "覆盖范围" if key == "coverage" else "补充说明"
+        value = _trim_note_lines(note_lines.get(key, []))
+        if not value:
+            errors.append(f"前言区 **{label}** 后缺少内容。")
+        else:
+            meta[key] = value
+
+    pending_sections = [(ln, sl) for name, ln, sl in sections if name == "待确认项"]
+    catalog_sections = [(ln, sl) for name, ln, sl in sections if name == "用例目录"]
+    trace_sections = [(ln, sl) for name, ln, sl in sections if name == "需求追溯"]
+    module_sections = [
+        (name, ln, sl)
+        for name, ln, sl in sections
+        if name not in RESERVED_MODULE_NAMES
     ]
 
-    cases: list[dict[str, Any]] = []
-    module = ""
-    group = ""
-    module_nodes: list[tuple[str, int]] = []
-    group_nodes: list[tuple[str, int]] = []
-    used_module_lines: set[int] = set()
-    used_group_lines: set[int] = set()
-    malformed_occupied_modules: set[int] = set()
-    malformed_occupied_groups: set[int] = set()
-    malformed_case_detected = False
-    seen_ungrouped_in_module = False
-    current_module_line: int | None = None
-    current_group_line: int | None = None
-    title_line_no: int | None = None
-    index = 0
-    while index < len(tree_lines):
-        raw = tree_lines[index]
-        if not raw.strip():
-            index += 1
-            continue
-        stripped = raw.strip()
-        line_no = index + 1
-        if stripped.startswith("#"):
-            is_title = stripped.startswith("# ") and stripped[2:].strip() == title
-            if stripped.startswith("####"):
-                errors.append(f"第 {line_no} 行：不得使用四级及更深标题。")
-            elif is_title and title_line_no is None:
-                title_line_no = line_no
-            else:
-                errors.append(
-                    f"第 {line_no} 行：任务树中不得出现标题“{stripped[:30]}”。"
-                )
-            index += 1
-            continue
-        if COUNT_PATTERN.match(stripped):
-            index += 1
-            continue
-        if re.match(r"^- \[x\]", stripped, re.IGNORECASE):
-            errors.append(f"第 {line_no} 行：不得使用已完成标记 - [x]。")
-            index += 1
-            continue
+    if not trace_sections:
+        errors.append("缺少唯一的 ## 需求追溯 小节。")
+    elif len(trace_sections) > 1:
+        errors.append("文档中出现多个 ## 需求追溯 小节，必须唯一。")
+    elif sections and sections[-1][0] != "需求追溯":
+        errors.append("## 需求追溯 必须位于文档末尾，其后不得再出现其他二级标题。")
 
-        node = NODE_PATTERN.match(stripped)
-        if not node:
-            errors.append(f"第 {line_no} 行：无法识别的任务树内容：{stripped[:30]}")
-            index += 1
-            continue
+    if len(pending_sections) > 1:
+        errors.append("文档中出现多个 ## 待确认项 小节，必须唯一。")
+    if len(catalog_sections) > 1:
+        errors.append("文档中出现多个 ## 用例目录 小节，必须唯一。")
 
-        node_text = node.group(1)
-        indent = _indent_of(raw)
-        case_match = CASE_LINE_PATTERN.match(raw)
-        case_group = ""
-        if indent == 0:
-            if case_match:
-                errors.append(f"第 {line_no} 行：用例缩进必须为 2 或 4 个空格。")
-                index = _skip_indented_block(tree_lines, index, indent)
-                continue
-            module = node_text.strip()
-            group = ""
-            seen_ungrouped_in_module = False
-            module_nodes.append((module, line_no))
-            current_module_line = line_no
-            current_group_line = None
-            index += 1
-            continue
-        if indent == 2 and not node_text.startswith("["):
-            if not module:
-                errors.append(f"第 {line_no} 行：分组之前缺少功能模块节点。")
-            elif seen_ungrouped_in_module:
-                errors.append(
-                    f"第 {line_no} 行：模块“{module}”下的无分组用例必须排在具名子模块之后。"
-                )
-            group = node_text.strip()
-            group_nodes.append((group, line_no))
-            current_group_line = line_no
-            index += 1
-            continue
-        if indent == 2 and node_text.startswith("[") and not case_match:
-            errors.append(
-                f"第 {line_no} 行：用例行格式错误（前置 `[测试类型]` 后须恰好一个空格，优先级须为大写 P0..P4）。"
-            )
-            index = _skip_indented_block(tree_lines, index, indent)
-            continue
-        if indent == 4 and not case_match:
-            if node_text.startswith("["):
-                errors.append(
-                    f"第 {line_no} 行：用例行格式错误（前置 `[测试类型]` 后须恰好一个空格，优先级须为大写 P0..P4）。"
-                )
-                index = _skip_indented_block(tree_lines, index, indent)
-                continue
-            if UNPREFIXED_CASE_LINE_PATTERN.match(raw):
-                errors.append(
-                    f"第 {line_no} 行：用例行缺少前置 [测试类型] 标签，格式应为“模块 → 子模块（可空）→ [测试类型] 正向/反向-标题-P0..P4”，请按规范修正或重新生成。"
-                )
-                malformed_case_detected = True
-                if current_module_line is not None:
-                    malformed_occupied_modules.add(current_module_line)
-                if current_group_line is not None:
-                    malformed_occupied_groups.add(current_group_line)
-                index = _skip_indented_block(tree_lines, index, indent)
-                continue
-            errors.append(
-                f"第 {line_no} 行：任务树目录层级仅支持 0（模块）或 2（子模块）个空格，请按“模块 → 子模块（可空）→ 用例”结构修正或重新生成。"
-            )
-            malformed_case_detected = True
-            if current_module_line is not None:
-                malformed_occupied_modules.add(current_module_line)
-            if current_group_line is not None:
-                malformed_occupied_groups.add(current_group_line)
-            index += 1
-            continue
-        if case_match is None:
-            if UNPREFIXED_CASE_LINE_PATTERN.match(raw):
-                errors.append(
-                    f"第 {line_no} 行：用例行缺少前置 [测试类型] 标签，格式应为“模块 → 子模块（可空）→ [测试类型] 正向/反向-标题-P0..P4”，请按规范修正或重新生成。"
-                )
-                malformed_case_detected = True
-                if current_module_line is not None:
-                    malformed_occupied_modules.add(current_module_line)
-                if current_group_line is not None:
-                    malformed_occupied_groups.add(current_group_line)
-                index = _skip_indented_block(tree_lines, index, indent)
-                continue
-            errors.append(
-                f"第 {line_no} 行：任务树目录层级仅支持 0（模块）或 2（子模块）个空格，请按“模块 → 子模块（可空）→ 用例”结构修正或重新生成。"
-            )
-            malformed_case_detected = True
-            if current_module_line is not None:
-                malformed_occupied_modules.add(current_module_line)
-            if current_group_line is not None:
-                malformed_occupied_groups.add(current_group_line)
-            index += 1
-            continue
-        if indent not in (2, 4):
-            errors.append(f"第 {line_no} 行：用例缩进必须为 2 或 4 个空格。")
-            index = _skip_indented_block(tree_lines, index, indent)
-            continue
+    first_module_ln = min((ln for _name, ln, _sl in module_sections), default=None)
+    first_catalog_ln = catalog_sections[0][0] if catalog_sections else None
+    first_trace_ln = trace_sections[0][0] if trace_sections else None
+    if pending_sections:
+        pending_ln = pending_sections[0][0]
+        if any(
+            later is not None and pending_ln > later
+            for later in (first_catalog_ln, first_module_ln, first_trace_ln)
+        ):
+            errors.append("## 待确认项 必须位于 ## 用例目录 与功能模块之前。")
+    if catalog_sections:
+        catalog_ln = catalog_sections[0][0]
+        if any(
+            later is not None and catalog_ln > later
+            for later in (first_module_ln, first_trace_ln)
+        ):
+            errors.append("## 用例目录 必须位于所有功能模块之前。")
 
-        case_type = case_match.group(2)
-        polarity = case_match.group(3)
-        case_title = case_match.group(4)
-        priority = case_match.group(5)
-        if not module:
-            errors.append(f"第 {line_no} 行：用例之前缺少功能模块节点。")
-        if indent == 2:
-            group = ""
-            current_group_line = None
-        elif not group:
-            errors.append(
-                f"第 {line_no} 行：用例缩进为 4 个空格但之前缺少分组节点（无分组时应缩进 2 个空格）。"
-            )
-        case_group = group if indent == 4 else ""
-        if indent == 2 and module:
-            seen_ungrouped_in_module = True
-        if case_title != case_title.strip():
-            errors.append(f"第 {line_no} 行：用例标题不得包含首尾空白。")
-        title_hit = CASE_ID_IN_TITLE_PATTERN.search(case_title)
-        if title_hit:
-            errors.append(
-                f"第 {line_no} 行：用例标题不得包含用例 ID '{title_hit.group(0)}'，"
-                "请移至下方引用行。"
-            )
-
-        case_indent = indent
-        end = _skip_indented_block(tree_lines, index, case_indent)
-        block = tree_lines[index + 1 : end]
-        first_offset = 0
-        while first_offset < len(block) and not block[first_offset].strip():
-            first_offset += 1
-        ref_match = (
-            REF_LINE_PATTERN.match(block[first_offset])
-            if first_offset < len(block)
-            else None
+    pending_entries: list[dict[str, Any]] = []
+    if pending_sections:
+        pending_rows = _parse_card_single_table_section(
+            "待确认项", pending_sections[0][1], PENDING_HEADERS, errors
         )
-        case_id = ""
-        refs: list[str] = []
-        if ref_match is None:
-            errors.append(
-                f"第 {line_no} 行：用例标题下首个非空行必须是引用行“> [TC-ID] 追溯: TRACE-ID”。"
-            )
-        else:
-            if _indent_of(block[first_offset]) != case_indent + 2:
-                errors.append(
-                    f"第 {line_no + first_offset + 1} 行：引用行缩进必须为 "
-                    f"{case_indent + 2} 个空格。"
-                )
-            case_id = (ref_match.group(1) or "").strip()
-            refs, ref_errors = parse_trace_id_list(ref_match.group(2))
-            errors.extend(f"第 {line_no} 行：{message}" for message in ref_errors)
-            if not case_id:
-                if not allow_unassigned_ids:
-                    errors.append(
-                        f"第 {line_no} 行：引用行缺少用例 ID（如需先补号请使用 --assign-ids）。"
-                    )
-            elif case_id in ("TC-NEW", "NEW") and not allow_unassigned_ids:
-                errors.append(
-                    f"第 {line_no} 行：引用行存在占位用例 ID '{case_id}'，请先执行 --assign-ids。"
-                )
+        if pending_rows:
+            pending_entries = _parse_pending_table(pending_rows, errors)
 
-        body_start = first_offset + 1 if ref_match is not None else first_offset
-        fields = _parse_fields(
-            block[body_start:],
-            line_no + 1 + body_start,
-            case_indent,
+    catalog_rows: list[list[str]] | None = None
+    if catalog_sections:
+        catalog_errors_before = len(errors)
+        parsed_catalog_rows = _parse_card_single_table_section(
+            "用例目录",
+            catalog_sections[0][1],
+            MD_CATALOG_HEADERS,
             errors,
-            warnings,
+            allow_empty_rows=not require_non_empty_cases,
         )
-        for name in REQUIRED_FIELDS:
-            if name not in fields:
-                errors.append(f"第 {line_no} 行：用例缺少必填字段“{name}”。")
-            elif not fields[name]:
-                errors.append(f"第 {line_no} 行：字段“{name}”下缺少列表项。")
-        for name in ("测试数据", "后置操作"):
-            if name in fields and not fields[name]:
-                errors.append(f"第 {line_no} 行：字段“{name}”下缺少列表项。")
+        if len(errors) == catalog_errors_before:
+            catalog_rows = parsed_catalog_rows
+    elif strict_count:
+        errors.append("缺少 ## 用例目录 小节。")
 
-        cases.append(
-            {
-                "id": case_id,
-                "module": module,
-                "type": case_type,
-                "group": case_group,
-                "polarity": polarity,
-                "title": case_title.strip(),
-                "design_method": "",
-                "priority": priority,
-                "pre_operations": fields.get("前置操作", []),
-                "test_data": fields.get("测试数据", []),
-                "steps": fields.get("测试步骤", []),
-                "expected_results": fields.get("预期结果", []),
-                "post_operations": fields.get("后置操作", []),
-                "traceability_refs": refs,
-            }
+    covered_entries: list[dict[str, Any]] = []
+    if trace_sections:
+        covered_rows = _parse_card_single_table_section(
+            "需求追溯", trace_sections[0][1], COVERED_HEADERS, errors
         )
-        if current_module_line is not None:
-            used_module_lines.add(current_module_line)
-        if case_group and current_group_line is not None:
-            used_group_lines.add(current_group_line)
-        index = end
-        continue
+        if covered_rows:
+            covered_entries = _parse_covered_table(covered_rows, errors)
 
-    for _name, node_line in module_nodes:
-        if node_line not in used_module_lines and node_line not in malformed_occupied_modules:
-            errors.append(f"第 {node_line} 行：功能模块“{_name}”下没有任何用例。")
-    for group_name, node_line in group_nodes:
-        if node_line not in used_group_lines and node_line not in malformed_occupied_groups:
-            errors.append(f"第 {node_line} 行：分组“{group_name}”下没有任何用例。")
+    cases: list[dict[str, Any]] = []
+    malformed_case_detected = False
+    for module_name, module_ln, module_lines in module_sections:
+        if not module_name:
+            errors.append(f"第 {module_ln} 行：二级标题模块名不能为空。")
+            continue
+        current_group = ""
+        current_group_ln: int | None = None
+        seen_ungrouped_in_module = False
+        used_module = False
+        malformed_occupied_module = False
+        group_nodes: list[tuple[str, int]] = []
+        used_group_lines: set[int] = set()
+        malformed_occupied_groups: set[int] = set()
 
-    if not declared_counts:
-        message = "缺少“> 用例数量: 用例 N 条”声明。"
-        (errors if strict_count else warnings).append(message)
-    elif len(declared_counts) > 1:
-        message = f"用例数量声明重复出现 {len(declared_counts)} 次。"
-        (errors if strict_count else warnings).append(message)
-    elif declared_counts[0] != len(cases) and not (malformed_case_detected and not cases):
-        message = f"用例数量声明为 {declared_counts[0]} 条，实际解析到 {len(cases)} 条。"
-        (errors if strict_count else warnings).append(message)
+        cursor = 0
+        while cursor < len(module_lines):
+            raw = module_lines[cursor]
+            if not raw.strip():
+                cursor += 1
+                continue
+            stripped = raw.strip()
+            line_no = module_ln + 1 + cursor
+            hm = CARD_ANY_HEADING_PATTERN.match(stripped)
+            if not hm:
+                errors.append(
+                    f"第 {line_no} 行：模块“{module_name}”中卡片之外出现无效内容：{stripped[:30]}"
+                )
+                malformed_case_detected = True
+                cursor += 1
+                continue
+
+            level = len(hm.group(1))
+            heading_body = (hm.group(2) or "").strip()
+            if level >= 5:
+                errors.append(f"第 {line_no} 行：不得使用五级及更深标题。")
+                malformed_occupied_module = True
+                if current_group_ln is not None:
+                    malformed_occupied_groups.add(current_group_ln)
+                malformed_case_detected = True
+                cursor = _find_card_block_end(module_lines, cursor)
+                continue
+            if level == 1:
+                errors.append(f"第 {line_no} 行：模块正文中不得出现一级标题。")
+                malformed_case_detected = True
+                cursor += 1
+                continue
+
+            if level == 3:
+                if not heading_body:
+                    errors.append(f"第 {line_no} 行：三级标题内容不能为空。")
+                    malformed_case_detected = True
+                    cursor += 1
+                    continue
+                is_ungrouped_case = _is_card_h3_ungrouped_case(
+                    heading_body, module_lines, cursor
+                )
+                if not is_ungrouped_case:
+                    if seen_ungrouped_in_module:
+                        errors.append(
+                            f"第 {line_no} 行：模块“{module_name}”下的无分组用例必须排在具名子模块之后。"
+                        )
+                    current_group = heading_body
+                    current_group_ln = line_no
+                    group_nodes.append((current_group, line_no))
+                    cursor += 1
+                    continue
+
+                # Ungrouped case under module (### ID Title).
+                seen_ungrouped_in_module = True
+                current_group = ""
+                current_group_ln = None
+                case_group = ""
+                hashes = "###"
+            else:
+                # level == 4 (#### ID Title under ### submodule)
+                if not current_group:
+                    errors.append(
+                        f"第 {line_no} 行：四级标题“{heading_body}”之前缺少三级子模块标题（无子模块用例请使用三级标题 ###）。"
+                    )
+                    malformed_occupied_module = True
+                    malformed_case_detected = True
+                    cursor = _find_card_block_end(module_lines, cursor)
+                    continue
+                case_group = current_group
+                hashes = "####"
+
+            block_end = _find_card_block_end(module_lines, cursor)
+            block = module_lines[cursor + 1 : block_end]
+            case_id, case_title = _split_card_heading(
+                raw, line_no, hashes, allow_unassigned_ids, errors
+            )
+
+            first_offset = 0
+            while first_offset < len(block) and not block[first_offset].strip():
+                first_offset += 1
+            if first_offset >= len(block):
+                errors.append(
+                    f"第 {line_no} 行：用例“{case_title or case_id}”缺少属性行与内容字段。"
+                )
+                case_type = polarity = priority = design_method = ""
+                refs: list[str] = []
+                body_start = first_offset
+            else:
+                attr_line_no = line_no + 1 + first_offset
+                case_type, polarity, priority, design_method, refs = (
+                    _parse_card_attr_line(block[first_offset], attr_line_no, errors)
+                )
+                body_start = (
+                    first_offset + 1
+                    if block[first_offset].strip().startswith(">")
+                    else first_offset
+                )
+
+            fields = _parse_card_fields(
+                block[body_start:],
+                line_no + 1 + body_start,
+                errors,
+                warnings,
+            )
+            for name in REQUIRED_FIELDS:
+                if name not in fields:
+                    errors.append(f"第 {line_no} 行：用例缺少必填字段“{name}”。")
+                elif not fields[name]:
+                    errors.append(f"第 {line_no} 行：字段“{name}”下缺少列表项。")
+            for name in ("测试数据", "后置操作"):
+                if name in fields and not fields[name]:
+                    errors.append(f"第 {line_no} 行：字段“{name}”下缺少列表项。")
+
+            cases.append(
+                {
+                    "id": case_id,
+                    "module": module_name,
+                    "type": case_type,
+                    "group": case_group,
+                    "polarity": polarity,
+                    "title": case_title,
+                    "design_method": design_method,
+                    "priority": priority,
+                    "pre_operations": fields.get("前置操作", []),
+                    "test_data": fields.get("测试数据", []),
+                    "steps": fields.get("测试步骤", []),
+                    "expected_results": fields.get("预期结果", []),
+                    "post_operations": fields.get("后置操作", []),
+                    "traceability_refs": refs,
+                }
+            )
+            used_module = True
+            if case_group and current_group_ln is not None:
+                used_group_lines.add(current_group_ln)
+            cursor = block_end
+
+        if not used_module and not malformed_occupied_module:
+            errors.append(f"第 {module_ln} 行：功能模块“{module_name}”下没有任何用例。")
+        for grp_name, grp_ln in group_nodes:
+            if grp_ln not in used_group_lines and grp_ln not in malformed_occupied_groups:
+                errors.append(f"第 {grp_ln} 行：分组“{grp_name}”下没有任何用例。")
+
     if require_non_empty_cases and not cases and not malformed_case_detected:
-        errors.append("文档未包含任何有效用例任务项（cases 必须为非空数组）。")
+        errors.append("文档未包含任何有效用例（cases 必须为非空数组）。")
 
-    entries = _parse_traceability_section(
-        trace_lines, errors, require_covered_table=len(separators) == 1
-    )
+    expected_stats = format_markdown_stats_line(cases, len(pending_entries))
+    if not stats_lines:
+        (errors if strict_count else warnings).append(
+            f"缺少统计概览行“{expected_stats}”。"
+        )
+    elif len(stats_lines) > 1:
+        (errors if strict_count else warnings).append(
+            f"用例统计概览行重复出现 {len(stats_lines)} 次。"
+        )
+    elif stats_lines[0][1] != expected_stats and not (malformed_case_detected and not cases):
+        (errors if strict_count else warnings).append(
+            f"用例统计概览与实际不符（声明为“{stats_lines[0][1]}”，实际应为“{expected_stats}”）。"
+        )
+
+    if catalog_rows is not None and not (malformed_case_detected and not cases):
+        expected_catalog = build_markdown_catalog_rows(cases)
+        if catalog_rows != expected_catalog:
+            (errors if strict_count else warnings).append(
+                "用例目录与正文用例不一致（请使用 validate_markdown_lists.py --fix 或 sync_artifacts.py 同步刷新）。"
+            )
+
+    entries = covered_entries + pending_entries
     if any(not case["design_method"] for case in cases):
         warnings.append(
-            "Markdown 不包含设计方法，导出 IR 后需从 Excel 合并或手工补充 design_method。"
+            "部分或全部用例缺少设计方法（design_method），导出或同步 Excel/XMind 前需补充。"
         )
 
     ir = {
@@ -2789,11 +3057,7 @@ def _resolve_sheet_name(
 
 def _metadata_conflict_errors(sources: list[tuple[str, dict[str, Any]]]) -> list[str]:
     """List every source's concrete value for metadata that cannot be merged."""
-    fields = list(META_CONFLICT_FIELDS)
-    # Markdown carries neither coverage nor notes, so those fields only conflict
-    # when no Markdown source is present.
-    if all(name != "Markdown" for name, _ir in sources):
-        fields.extend(META_NOTE_CONFLICT_FIELDS)
+    fields = list(META_CONFLICT_FIELDS) + list(META_NOTE_CONFLICT_FIELDS)
     errors: list[str] = []
     for field, label in fields:
         values = [(name, ir["meta"].get(field)) for name, ir in sources]
@@ -2820,13 +3084,7 @@ def _metadata_update_warnings(
     """Report ``old -> new`` for every metadata value the primary source wins."""
     warnings: list[str] = []
     base_meta = base["meta"]
-    fields = list(META_CONFLICT_FIELDS)
-    # Coverage/notes are only authoritative when the primary is not Markdown,
-    # which never carries them.
-    if base_name != "Markdown" and all(
-        name != "Markdown" for name, _ir in supplements
-    ):
-        fields.extend(META_NOTE_CONFLICT_FIELDS)
+    fields = list(META_CONFLICT_FIELDS) + list(META_NOTE_CONFLICT_FIELDS)
     for field, label in fields:
         new_value = base_meta.get(field)
         for name, ir in supplements:
@@ -2954,17 +3212,17 @@ def merge_artifacts_to_ir(
     if require_consistency:
         for index, (left_name, left) in enumerate(sources):
             for right_name, right in sources[index + 1:]:
+                has_md = "Markdown" in (left_name, right_name)
                 errors.extend(describe_ir_differences(
                     left, right, left_name, right_name,
                     include_tree_fields="Excel" not in (left_name, right_name),
-                    include_design_method="Markdown" not in (left_name, right_name),
+                    include_design_method=True,
+                    skip_empty_markdown_design_method=has_md,
                 ))
-                # Markdown carries neither root note field, so a missing value
-                # there is expected rather than a drift.
-                if "Markdown" not in (left_name, right_name):
-                    errors.extend(describe_meta_notes_differences(
-                        left, right, left_name, right_name
-                    ))
+                errors.extend(describe_meta_notes_differences(
+                    left, right, left_name, right_name,
+                    skip_empty_markdown=has_md,
+                ))
         if errors:
             return {}, errors, warnings
     elif not allow_metadata_update:
@@ -2987,7 +3245,7 @@ def merge_artifacts_to_ir(
 
     # 单源解析时的通用提示在合并后可能已不成立，按合并结果重算。
     stale = (
-        "Markdown 不包含设计方法，导出 IR 后需从 Excel 合并或手工补充 design_method。",
+        "部分或全部用例缺少设计方法（design_method），导出或同步 Excel/XMind 前需补充。",
         "Excel 不包含正向/反向信息，请在导出的 IR 中补充 polarity。",
     )
     warnings[:] = [warning for warning in warnings if warning not in stale]
@@ -3182,14 +3440,8 @@ def _inspect_summary(
     lines = [f"=== {source} ==="]
     lines.append(f"需求名称：{meta.get('requirement_name') or '（空）'}")
     lines.append(f"上线日期：{meta.get('release_date') or '（空）'}")
-    if source == "Markdown" and not meta.get("coverage"):
-        lines.append("覆盖范围：Markdown 不含覆盖范围字段（以 Excel 生成说明为准）")
-    else:
-        lines.append(f"覆盖范围：{meta.get('coverage') or '（空）'}")
-    if source == "Markdown" and not meta.get("notes"):
-        lines.append("补充说明：Markdown 不含补充说明字段（以 Excel 生成说明为准）")
-    else:
-        lines.append(f"补充说明：{meta.get('notes') or '（空）'}")
+    lines.append(f"覆盖范围：{meta.get('coverage') or '（空）'}")
+    lines.append(f"补充说明：{meta.get('notes') or '（空）'}")
     lines.append(f"用例总数：{len(cases)}")
     lines.append(f"用例 ID：{_format_id_list([case.get('id', '') for case in cases])}")
 
@@ -3230,11 +3482,7 @@ def _inspect_summary(
             )
         )
 
-    hint = (
-        "Markdown 不含设计方法（以 Excel 为准）"
-        if source == "Markdown"
-        else "（空）"
-    )
+    hint = "（空）"
     if ids:
         by_id = {case.get("id", ""): case for case in cases}
         for wanted in ids:

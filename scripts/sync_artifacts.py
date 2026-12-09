@@ -64,11 +64,9 @@ def prepare_sync_ir(
     )
     if errors:
         return {}, errors, warnings, {}
-    if not excel_exists and not xmind_exists:
+    if excel_path is None and xmind_path is None:
         # Pure-Markdown sync writes no Excel/XMind, so design_method hints are noise.
         warnings = [warning for warning in warnings if "design_method" not in warning]
-        ir["meta"]["coverage"] = ""
-        ir["meta"]["notes"] = ""
 
     renumber_mapping: dict[str, str] = {}
     try:
