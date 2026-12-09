@@ -1383,6 +1383,37 @@ class ExcelFormatTests(unittest.TestCase):
             "“用例数量”必须为纯文本",
         )
 
+    def test_info_and_list_errors_hint_sync_artifacts_from_excel(self):
+        cases = (
+            (
+                lambda workbook: workbook["生成说明"].__setitem__("B4", "9"),
+                "与实际用例行数 1 不一致",
+            ),
+            (
+                lambda workbook: workbook["生成说明"].__setitem__("B5", "99"),
+                "与实际统计",
+            ),
+            (
+                lambda workbook: workbook["测试用例"].__setitem__("J3", "1. 已登录"),
+                "仅 1 项时不得带编号前缀",
+            ),
+        )
+        for mutate, marker in cases:
+            with self.subTest(marker=marker), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "cases.xlsx"
+                save_workbook_atomic(build_workbook_from_ir(valid_ir()), path)
+                workbook = load_workbook(path)
+                mutate(workbook)
+                workbook.save(path)
+                errors = validate_excel_file(path)
+            self.assertTrue(
+                any(
+                    marker in error and "sync_artifacts.py --from-excel" in error
+                    for error in errors
+                ),
+                errors,
+            )
+
     def test_main_rejects_list_markers_and_numeric_count(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "cases.xlsx"
@@ -2643,30 +2674,24 @@ class CaseBaselineTests(unittest.TestCase):
             self.assertEqual(merged, {})
             self.assertTrue(any("无法读取 Markdown" in error for error in errors), errors)
 
-    def test_merge_reports_missing_fields_after_combining_sources(self):
+    def test_merge_markdown_and_excel_preserves_unified_fields_without_warnings(self):
         with tempfile.TemporaryDirectory() as directory:
             directory_path = Path(directory)
             markdown = directory_path / "cases.md"
             excel = directory_path / "cases.xlsx"
-            xmind = directory_path / "cases.xmind"
             ir = normalize_baseline(valid_ir())
             markdown.write_text(render_markdown(ir), encoding="utf-8")
             save_workbook_atomic(build_workbook_from_ir(valid_ir()), excel)
 
-            _, errors, warnings = merge_artifacts_to_ir(
+            merged, errors, warnings = merge_artifacts_to_ir(
                 md_path=markdown, excel_path=excel
             )
         self.assertEqual(errors, [])
-        self.assertNotIn(
-            "Markdown 不包含设计方法，导出 IR 后需从 Excel 合并或手工补充 design_method。",
-            warnings,
-        )
-        self.assertFalse(
-            any("缺少 design_method" in warning for warning in warnings), warnings
-        )
-        self.assertFalse(
-            any("不包含正向/反向" in warning for warning in warnings), warnings
-        )
+        self.assertEqual(warnings, [])
+        expected = ir["cases"][0]
+        actual = merged["cases"][0]
+        self.assertEqual(actual["design_method"], expected["design_method"])
+        self.assertEqual(actual["polarity"], expected["polarity"])
 
     def test_markdown_round_trip_preserves_core_fields(self):
         ir = normalize_baseline(valid_ir())
@@ -5658,6 +5683,12 @@ class IdCommandGuardTests(unittest.TestCase):
             self.assertIn("不符合格式", stderr)
             self.assertEqual(hashlib.sha256(baseline.read_bytes()).hexdigest(), digest)
 
+    def test_renumber_rejects_dict_traceability_without_compat_branch(self):
+        self._assert_blocked(
+            lambda ir: ir.__setitem__("traceability", {"TRACE-REG-001": {}}),
+            "traceability 必须是数组",
+        )
+
     def test_assign_ids_rejects_malformed_id_prefix(self):
         ir = valid_ir()
         ir["cases"][0]["id"] = "TC-NEW"
@@ -7132,6 +7163,18 @@ class XMindAuditFixTests(unittest.TestCase):
         entries, errors = self._read_bytes(self._pack(many))
         self.assertEqual(entries, {})
         self.assertIn("条目数", errors[0])
+
+    def test_archive_extra_entry_error_hints_sync_artifacts_from_xmind(self):
+        files = {**build_xmind_files(valid_ir()), "extra.txt": b"x"}
+        _ir, errors = self._validate_bytes(self._pack(files))
+        self.assertTrue(
+            any(
+                "归档包含多余文件" in error
+                and "sync_artifacts.py --from-xmind" in error
+                for error in errors
+            ),
+            errors,
+        )
 
     def test_module_labels_are_rejected(self):
         files = build_xmind_files(valid_ir())
@@ -9395,7 +9438,7 @@ class DocumentationIntegrityTests(unittest.TestCase):
             ROOT / "SKILL.md",
             ROOT / "README.md",
             *sorted((ROOT / "references").glob("*.md")),
-            ROOT / "scripts" / "audit_office_inputs.py",
+            *sorted((ROOT / "scripts").glob("*.py")),
         ]
         for path in targets:
             text = path.read_text(encoding="utf-8")
@@ -9661,8 +9704,8 @@ class MarkdownCardFormatTests(unittest.TestCase):
             self.assertEqual(parsed["meta"]["coverage"], "新覆盖范围")
             self.assertEqual(parsed["meta"]["notes"], "基于需求文档生成")
 
-    def test_legacy_task_tree_format_is_rejected_without_fallback(self):
-        legacy_md = (
+    def test_non_card_task_list_format_is_rejected(self):
+        task_list_md = (
             "# 测试用例 - 2026-11-24 - [注册]\n\n"
             "> 用例数量: 用例 1 条\n\n"
             "- [ ] 注册模块\n\n"
@@ -9680,7 +9723,7 @@ class MarkdownCardFormatTests(unittest.TestCase):
             "| :--- | :--- | :--- | :--- | :--- |\n"
             "| TRACE-REG-001 | 注册需求.md | 1.1 手机号 | 手机号必须为11位数字 | TC-ZC-001 |\n"
         )
-        errors = validate(legacy_md)
+        errors = validate(task_list_md)
         self.assertTrue(errors)
 
     def test_card_edge_guards_for_attr_heading_catalog_and_preamble_lists(self):

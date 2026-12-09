@@ -170,7 +170,8 @@ def validate_info_sheet(
     if count_text and COUNT_PATTERN.fullmatch(count_text) and int(count_text) != expected_count:
         errors.append(
             f"生成说明字段“用例数量”为 {count_text}，"
-            f"与实际用例行数 {expected_count} 不一致。"
+            f"与实际用例行数 {expected_count} 不一致"
+            "（可使用 sync_artifacts.py --from-excel 自动规范化）。"
         )
 
     if expected_stats is not None:
@@ -185,7 +186,8 @@ def validate_info_sheet(
             if actual_val is not None and actual_val != expected_val:
                 errors.append(
                     f"生成说明字段“{stat_label}”为“{actual_val}”，"
-                    f"与实际统计“{expected_val}”不一致。"
+                    f"与实际统计“{expected_val}”不一致"
+                    "（可使用 sync_artifacts.py --from-excel 自动规范化）。"
                 )
 
     for row in range(1, (info.max_row or 0) + 1):
@@ -260,6 +262,7 @@ def _validate_case_list_cells(ws: Any, errors: list[str]) -> None:
                 errors.append(
                     f"主工作表第 {row} 行第 {_column_letter(column)} 列"
                     f"（{V2_HEADERS[column - 1]}）：{message}"
+                    "（可使用 sync_artifacts.py --from-excel 自动规范化）"
                 )
 
 
