@@ -4324,12 +4324,7 @@ def main(argv: list[str] | None = None) -> int:
                 raw_case["id"] = normalized["id"]
 
             entries = raw.get("traceability")
-            if isinstance(entries, dict):
-                raw_entries = entries.values()
-            elif isinstance(entries, (list, tuple)):
-                raw_entries = entries
-            else:
-                raw_entries = []
+            raw_entries = entries if isinstance(entries, (list, tuple)) else []
             order = {case["id"]: index for index, case in enumerate(ordered_norms)}
             for entry in raw_entries:
                 if (

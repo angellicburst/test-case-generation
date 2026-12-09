@@ -78,7 +78,10 @@ def _validate_xmind_archive_structure(
     if missing:
         errors.append(f"归档缺少必需文件: {'、'.join(sorted(missing))}。")
     if extra:
-        errors.append(f"归档包含多余文件: {'、'.join(sorted(extra))}。")
+        errors.append(
+            f"归档包含多余文件: {'、'.join(sorted(extra))}。"
+            "（若由 XMind 客户端另存产生，可使用 sync_artifacts.py --from-xmind 规范化）"
+        )
 
     content_sheets = _decode_json(entries, "content.json", list, errors)
     metadata = _decode_json(entries, "metadata.json", dict, errors)
