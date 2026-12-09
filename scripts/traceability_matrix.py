@@ -7,7 +7,7 @@ from typing import Any
 
 STATUSES = {"待覆盖", "已覆盖", "待确认"}
 PENDING_FIELDS = ("issue", "assumption", "question")
-TRACE_ID_INVALID_PATTERN = re.compile(r"[\s,\[\]，]")
+TRACE_ID_INVALID_PATTERN = re.compile(r"[\s,\[\]，、]")
 EXTERNAL_SPEC_PREFIX = "外部规范:"
 
 
@@ -20,20 +20,24 @@ def _has_newline(value: str) -> bool:
 
 
 def parse_trace_id_list(text: Any) -> tuple[list[str], list[str]]:
-    """Parse comma-separated trace IDs, accepting both ASCII and full-width commas."""
+    """Parse ``、``-delimited trace IDs or case IDs, rejecting commas."""
     raw = _text_field(text)
     if not raw:
         return [], ["追溯 ID 不能为空。"]
+    if "," in raw or "，" in raw:
+        return [], [
+            "多 ID 列表必须使用顿号“、”分隔，不得使用逗号（例如：TRACE-XXX-001、TRACE-XXX-002）。"
+        ]
 
     ids: list[str] = []
     errors: list[str] = []
-    for part in re.split(r"[,，]", raw):
+    for part in raw.split("、"):
         trace_id = part.strip()
         if not trace_id:
             errors.append("追溯 ID 列表中存在空项。")
             continue
         if TRACE_ID_INVALID_PATTERN.search(trace_id):
-            errors.append(f"追溯 ID '{trace_id}' 含非法字符（空白、逗号或方括号）。")
+            errors.append(f"追溯 ID '{trace_id}' 含非法字符（空白、逗号、顿号或方括号）。")
             continue
         if trace_id in ids:
             errors.append(f"追溯 ID 重复: '{trace_id}'。")
@@ -43,14 +47,14 @@ def parse_trace_id_list(text: Any) -> tuple[list[str], list[str]]:
 
 
 def format_trace_id_list(entries_or_ids: Any) -> str:
-    """Join trace entries (dicts with ``id``) or plain IDs with ``, ``."""
+    """Join trace entries (dicts with ``id``) or plain IDs with ``、``."""
     items: list[str] = []
     for item in entries_or_ids or []:
         value = item.get("id") if isinstance(item, dict) else item
         text = _text_field(value)
         if text:
             items.append(text)
-    return ", ".join(items)
+    return "、".join(items)
 
 
 def _normalize_case_ids(value: Any) -> tuple[list[str], list[str]]:
@@ -114,7 +118,7 @@ def validate_traceability_entries(
             continue
         if TRACE_ID_INVALID_PATTERN.search(trace_id):
             errors.append(
-                f"{label}的 id '{trace_id}' 含非法字符（空白、逗号或方括号）。"
+                f"{label}的 id '{trace_id}' 含非法字符（空白、逗号、顿号或方括号）。"
             )
             continue
         if trace_id in result:

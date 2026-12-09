@@ -10,9 +10,16 @@ import stat
 import sys
 import tempfile
 import unicodedata
+import zipfile
+import zlib
 from datetime import date
 from pathlib import Path
 from typing import Any
+
+try:  # ``lzma`` is standard but may be unavailable on stripped builds.
+    import lzma as _lzma
+except ImportError:  # pragma: no cover - platform dependent
+    _lzma = None
 
 DATE_PLACEHOLDER = "未指定日期"
 DATE_PATTERN = re.compile(r"\d{4}-\d{2}-\d{2}")
@@ -45,6 +52,129 @@ MIN_ROW_HEIGHT = 24
 MAX_ROW_HEIGHT = 409
 ROW_HEIGHT_PER_LINE = 16
 ROW_HEIGHT_PADDING = 8
+
+EXCEL_MAX_ENTRIES = 1024
+EXCEL_MAX_ENTRY_BYTES = 32 * 1024 * 1024
+EXCEL_MAX_TOTAL_BYTES = 64 * 1024 * 1024
+EXCEL_RATIO_MIN_UNCOMPRESSED = 2 * 1024 * 1024
+EXCEL_MAX_COMPRESSION_RATIO = 200
+
+ZIP_DECOMPRESS_ERRORS: tuple[type[BaseException], ...] = (
+    zipfile.BadZipFile,
+    RuntimeError,
+    OSError,
+    EOFError,
+    NotImplementedError,
+    zlib.error,
+)
+if _lzma is not None:
+    ZIP_DECOMPRESS_ERRORS += (_lzma.LZMAError,)
+
+
+def _bad_zip_entry_path(name: str) -> bool:
+    if not name or "\x00" in name:
+        return True
+    if name.startswith(("/", "\\")):
+        return True
+    normalized = name.replace("\\", "/")
+    if ":" in normalized:
+        return True
+    return ".." in normalized.split("/")
+
+
+def read_zip_archive_safe(
+    path: str | Path,
+    *,
+    file_label: str = "ZIP",
+    max_entries: int = 64,
+    max_entry_bytes: int = 16 * 1024 * 1024,
+    max_total_bytes: int = 32 * 1024 * 1024,
+    max_compression_ratio: int = 200,
+    ratio_min_uncompressed: int = 2 * 1024 * 1024,
+    collect_entries: bool = True,
+) -> tuple[dict[str, bytes], list[str]]:
+    """Read or preflight-validate a ZIP archive under security limits."""
+    source = Path(path)
+    if not source.is_file():
+        return {}, [f"文件不存在: {source}"]
+    entries: dict[str, bytes] = {}
+    try:
+        archive = zipfile.ZipFile(source)
+    except (ValueError, *ZIP_DECOMPRESS_ERRORS) as exc:
+        return {}, [f"无法读取 {file_label} 文件: {source}（{exc}）"]
+    with archive:
+        infos = archive.infolist()
+        if len(infos) > max_entries:
+            return {}, [
+                f"超出安全大小或压缩比限制：条目数 {len(infos)} 超过 {max_entries}。"
+            ]
+        names = [info.filename for info in infos]
+        if len(names) != len(set(names)):
+            return {}, ["归档中存在重复条目，拒绝解析。"]
+        for info in infos:
+            if info.flag_bits & 0x1:
+                return {}, ["归档包含加密条目，拒绝解析。"]
+            if _bad_zip_entry_path(info.filename):
+                return {}, [f"归档包含非法归档路径: {info.filename}"]
+            if stat.S_ISLNK(info.external_attr >> 16):
+                return {}, [f"归档包含非法归档路径: {info.filename}"]
+
+        total = 0
+        for info in infos:
+            if info.is_dir():
+                continue
+            size = 0
+            chunks: list[bytes] = []
+            try:
+                with archive.open(info) as handle:
+                    while True:
+                        chunk = handle.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        size += len(chunk)
+                        total += len(chunk)
+                        if size > max_entry_bytes:
+                            return {}, [
+                                "超出安全大小或压缩比限制："
+                                f"{info.filename} 解压后超过单条上限。"
+                            ]
+                        if total > max_total_bytes:
+                            return {}, [
+                                "超出安全大小或压缩比限制：归档解压总量超过上限。"
+                            ]
+                        if collect_entries:
+                            chunks.append(chunk)
+            except ZIP_DECOMPRESS_ERRORS as exc:
+                return {}, [f"无法读取 {file_label} 文件: {source}（{exc}）"]
+            if (
+                info.compress_type != zipfile.ZIP_STORED
+                and size > ratio_min_uncompressed
+                and info.compress_size > 0
+                and size / info.compress_size > max_compression_ratio
+            ):
+                return {}, [
+                    "超出安全大小或压缩比限制："
+                    f"{info.filename} 压缩比 {size / info.compress_size:.1f} 超过 "
+                    f"{max_compression_ratio}。"
+                ]
+            if collect_entries:
+                entries[info.filename] = b"".join(chunks)
+    return entries, []
+
+
+def validate_excel_zip_safe(path: str | Path) -> list[str]:
+    """Preflight-validate an ``.xlsx`` ZIP container before passing it to openpyxl."""
+    _, errors = read_zip_archive_safe(
+        path,
+        file_label="Excel",
+        max_entries=EXCEL_MAX_ENTRIES,
+        max_entry_bytes=EXCEL_MAX_ENTRY_BYTES,
+        max_total_bytes=EXCEL_MAX_TOTAL_BYTES,
+        max_compression_ratio=EXCEL_MAX_COMPRESSION_RATIO,
+        ratio_min_uncompressed=EXCEL_RATIO_MIN_UNCOMPRESSED,
+        collect_entries=False,
+    )
+    return errors
 
 
 def is_valid_date_or_placeholder(value: object) -> bool:

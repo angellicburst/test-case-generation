@@ -230,49 +230,45 @@ def _validate_topics_integrity(sheets: list[Any], errors: list[str]) -> None:
             walk(sheet.get("rootTopic"), f"第 {index} 个画布的根主题", 1)
 
 
-def validate_xmind_file_with_ir(
+def validate_xmind_file_with_details(
     file_path: Path,
     sheet_name: str = "测试用例",
     baseline: dict[str, Any] | None = None,
-) -> tuple[dict[str, Any], list[str]]:
-    """Validate one archive and return ``(parsed_ir, deduped_errors)``."""
+) -> tuple[dict[str, Any], list[str], list[str]]:
+    """Validate one archive and return ``(parsed_ir, deduped_errors, deduped_warnings)``."""
     file_path = Path(file_path)
     errors: list[str] = []
+    warnings: list[str] = []
     if not file_path.is_file():
-        return {}, [f"文件不存在: {file_path}"]
+        return {}, [f"文件不存在: {file_path}"], []
     sheet_errors = validate_sheet_name(sheet_name, label="主画布名")
     if sheet_errors:
-        return {}, _dedupe(sheet_errors)
+        return {}, _dedupe(sheet_errors), []
 
     entries, errors = read_xmind_archive_safe(file_path)
     if errors:
         # AUD-21: never continue into parsing after an archive failure.
-        return {}, _dedupe(errors)
+        return {}, _dedupe(errors), []
 
     content_sheets, metadata, manifest = _validate_xmind_archive_structure(
         entries, errors
     )
     if content_sheets is None or metadata is None or manifest is None:
         # AUD-21: short-circuit when any parsed structure is unavailable.
-        return {}, _dedupe(errors)
+        return {}, _dedupe(errors), []
 
     _validate_sheet_inventory(content_sheets, sheet_name, errors)
     _validate_topics_integrity(content_sheets, errors)
 
-    ir, parse_errors, _warnings, _sheet_titles = _parse_xmind_from_content(
+    ir, parse_errors, parse_warnings, _sheet_titles = _parse_xmind_from_content(
         content_sheets, sheet_name=sheet_name, strict_count=True
     )
     errors.extend(parse_errors)
+    warnings.extend(parse_warnings)
     if ir:
-        errors.extend(
-            validate_baseline(
-                ir, require_design_method=True, require_tree_fields=True
-            )
-        )
+        errors.extend(validate_baseline(ir))
         if baseline is not None:
-            prepared, preparation_errors = prepare_baseline_for_comparison(
-                baseline, require_design_method=True
-            )
+            prepared, preparation_errors = prepare_baseline_for_comparison(baseline)
             errors.extend(preparation_errors)
             if prepared:
                 errors.extend(
@@ -281,9 +277,6 @@ def validate_xmind_file_with_ir(
                         ir,
                         "基线 IR",
                         "XMind",
-                        include_tree_fields=True,
-                        include_design_method=True,
-                        compare_case_order=True,
                     )
                 )
                 errors.extend(
@@ -291,7 +284,19 @@ def validate_xmind_file_with_ir(
                         prepared, ir, "基线 IR", "XMind"
                     )
                 )
-    return ir, _dedupe(errors)
+    return ir, _dedupe(errors), _dedupe(warnings)
+
+
+def validate_xmind_file_with_ir(
+    file_path: Path,
+    sheet_name: str = "测试用例",
+    baseline: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], list[str]]:
+    """Validate one archive and return ``(parsed_ir, deduped_errors)``."""
+    ir, errors, _warnings = validate_xmind_file_with_details(
+        file_path, sheet_name=sheet_name, baseline=baseline
+    )
+    return ir, errors
 
 
 def validate_xmind_file(
@@ -342,9 +347,11 @@ def main(argv: list[str] | None = None) -> int:
             else DEFAULT_SHEET_NAME
         )
 
-    ir, errors = validate_xmind_file_with_ir(
+    ir, errors, warnings = validate_xmind_file_with_details(
         target, sheet_name=sheet_name, baseline=baseline
     )
+    for warning in warnings:
+        print(f"提示：{warning}", file=sys.stderr)
     if errors:
         print(f"XMind 校验失败: 发现 {len(errors)} 处错误:", file=sys.stderr)
         for index, error in enumerate(errors, start=1):

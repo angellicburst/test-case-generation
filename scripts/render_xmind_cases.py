@@ -21,6 +21,7 @@ from typing import Any
 
 from case_baseline import (
     canonical_tree_order,
+    format_xmind_root_labels,
     load_baseline_raw,
     normalize_baseline,
     prepare_render_ir,
@@ -118,9 +119,10 @@ def _build_case_topic(
     )
     labels = [
         case["type"],
+        case["polarity"],
         case["priority"],
         case["design_method"],
-        f"追溯: {', '.join(sorted_refs)}",
+        f"追溯: {'、'.join(sorted_refs)}",
     ]
 
     field_topics: list[dict[str, Any]] = []
@@ -148,7 +150,7 @@ def _build_case_topic(
 
     return _make_topic(
         _deterministic_id("cases", "case", case["id"]),
-        f"[{case['id']}] {case['polarity']}-{case['title']}",
+        f"{case['id']} {case['title']}",
         labels=labels,
         children=field_topics,
     )
@@ -159,6 +161,7 @@ def _build_cases_sheet(
     cases: list[dict[str, Any]],
     traceability: list[dict[str, Any]],
     resolved_sheet: str,
+    pending_count: int = 0,
 ) -> dict[str, Any]:
     trace_order = {entry["id"]: index for index, entry in enumerate(traceability)}
     default_order = len(trace_order)
@@ -212,7 +215,7 @@ def _build_cases_sheet(
         _deterministic_id("cases", "root"),
         root_title,
         structure_class=XMIND_STRUCTURE_RIGHT,
-        labels=[f"用例数量: {len(cases)} 条"],
+        labels=format_xmind_root_labels(cases, pending_count),
         notes=_format_root_notes(meta.get("coverage", ""), meta.get("notes", "")),
         children=module_topics,
     )
@@ -233,7 +236,7 @@ def _build_traceability_sheet(covered_entries: list[dict[str, Any]]) -> dict[str
         fields = []
         for label, key in zip(XMIND_COVERED_FIELDS, XMIND_COVERED_KEYS):
             if key == "case_ids":
-                value = ", ".join(
+                value = "、".join(
                     str(case_id).strip()
                     for case_id in entry.get("case_ids") or []
                     if str(case_id).strip()
@@ -314,7 +317,7 @@ def build_xmind_files(
     sheet_name: str | None = None,
 ) -> dict[str, bytes]:
     """Build the ordered ``.xmind`` archive entries for ``ir``."""
-    errors = validate_baseline(ir, require_design_method=True)
+    errors = validate_baseline(ir)
     if errors:
         raise ValueError("IR 校验失败:\n" + "\n".join(errors))
     payload = normalize_baseline(ir)
@@ -334,7 +337,11 @@ def build_xmind_files(
 
     content_sheets: list[dict[str, Any]] = [
         _build_cases_sheet(
-            payload["meta"], payload["cases"], payload["traceability"], resolved_sheet
+            payload["meta"],
+            payload["cases"],
+            payload["traceability"],
+            resolved_sheet,
+            len(pending_entries),
         ),
         _build_traceability_sheet(covered_entries),
     ]
@@ -427,7 +434,7 @@ def main(argv: list[str] | None = None) -> int:
     committed = False
     try:
         raw = load_baseline_raw(args.baseline)
-        ir, errors, warnings = prepare_render_ir(raw, require_design_method=True)
+        ir, errors, warnings = prepare_render_ir(raw)
         if errors:
             print("\n".join(errors), file=sys.stderr)
             return 1

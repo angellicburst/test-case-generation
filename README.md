@@ -18,9 +18,9 @@
 | :--- | :--- | :--- |
 | Markdown | `测试用例-{上线日期}-{需求名称}.md` | 卡片式文档：概览统计、条件待确认项、用例目录、模块/子模块卡片与文末需求追溯 |
 | XMind | `测试用例-{上线日期}-{需求名称}.xmind` | 现代 `.xmind` 多画布逻辑图：测试用例、需求追溯及条件待确认项 |
-| Excel | `测试用例-{上线日期}-{需求名称}.xlsx` | 11 列固定表头主表 + `生成说明` + `需求追溯` + 条件 `待确认项` |
+| Excel | `测试用例-{上线日期}-{需求名称}.xlsx` | 14 列固定表头主表 + `生成说明` + `需求追溯` + 条件 `待确认项` |
 
-- 未指定格式时默认输出 Markdown；输出路径按「用户指定目录/文件名 → 项目 `TCD/{上线日期}/{格式}/`（`Markdown` / `Excel` / `Xmind`）→ 询问用户」确定。
+- 未指定格式时默认输出 Markdown；输出路径按「用户指定目录/文件名 → 项目 `TCD/{上线日期}/{格式}/`（`Markdown` / `Excel` / `XMind`）→ 询问用户」确定。
 - 交付目录只保留最终 `.md` / `.xlsx` / `.xmind`，不留临时 IR 或独立矩阵 JSON；抽查确认无待确认及待裁决变更后，通过 `case_baseline.py cleanup` 清理临时 IR。
 
 ## 目录结构
@@ -35,7 +35,7 @@ test-case-generation/
 │   ├── traceability-matrix.md         # 需求追溯与待确认项收敛规范
 │   ├── markdown-format.md             # 卡片式 Markdown 结构与维护规范
 │   ├── xmind-format.md                # XMind 画布、节点与标签规范
-│   └── excel-format.md                # Excel 11 列、工作表与参数约定
+│   └── excel-format.md                # Excel 14 列、工作表与参数约定
 ├── assets/
 │   ├── md-test-case-template.md       # Markdown 用例模板
 │   ├── excel-test-case-template.xlsx  # Excel 用例模板
@@ -46,13 +46,13 @@ test-case-generation/
 │   ├── case_baseline.py               # IR 校验、导出、抽查、补号、重排与清理
 │   ├── render_cases.py                # 从临时 IR 一键渲染多格式并全量校验
 │   ├── render_markdown_cases.py       # Markdown 渲染器
-│   ├── create_excel_cases.py          # Excel 工作簿构建器
+│   ├── render_excel_cases.py          # Excel 工作簿渲染器
 │   ├── render_xmind_cases.py          # XMind 归档渲染器
-│   ├── sync_artifacts.py              # 人工改 Markdown 后同步多格式产物
+│   ├── sync_artifacts.py              # 人工改稿后原地规范化及同步多格式产物
 │   ├── traceability_matrix.py         # 追溯条目校验与关联汇总
 │   ├── validation_utils.py            # 生成器与校验器共享工具
-│   ├── validate_markdown_lists.py     # Markdown 格式校验与 --fix 列表/目录修复
-│   ├── validate_excel_cases.py        # Excel 工作簿格式与追溯校验
+│   ├── validate_markdown_lists.py     # Markdown 只读格式与追溯校验
+│   ├── validate_excel_cases.py        # Excel 工作簿安全、结构与追溯校验
 │   ├── validate_xmind_cases.py        # XMind 归档安全、结构与追溯校验
 │   └── validate_traceability_bundle.py # 多格式跨源一致性与追溯闭环校验
 └── tests/
@@ -83,12 +83,12 @@ python "{本目录}/scripts/render_cases.py" --baseline "<ir.json>" --markdown "
 python "{本目录}/scripts/case_baseline.py" inspect --markdown "<输出.md>" [--excel "<输出.xlsx>"] [--xmind "<输出.xmind>"] --merged --list
 python "{本目录}/scripts/case_baseline.py" cleanup --baseline "<ir.json>"
 
-# 4. 维护场景：从既有产物导出 IR，或改完 Markdown 后同步 Excel / XMind
-python "{本目录}/scripts/case_baseline.py" export --markdown "<文件.md>" [--excel "<文件.xlsx>"] --output "<ir.json>" --force
-python "{本目录}/scripts/sync_artifacts.py" --from-markdown "<文件.md>" [--excel "<文件.xlsx>"] [--xmind "<文件.xmind>"] [--assign-ids] [--default-design-method "等价类划分"] [--update-meta]
+# 4. 维护场景：从既有产物导出 IR，或任意格式改稿后原地规范化与同步其他格式
+python "{本目录}/scripts/case_baseline.py" export [--markdown "<文件.md>"] [--excel "<文件.xlsx>"] [--xmind "<文件.xmind>"] --output "<ir.json>" --force
+python "{本目录}/scripts/sync_artifacts.py" --from-markdown "<文件.md>"|--from-excel "<文件.xlsx>"|--from-xmind "<文件.xmind>" [--markdown "<文件.md>"] [--excel "<文件.xlsx>"] [--xmind "<文件.xmind>"] [--assign-ids] [--update-meta]
 
-# 5. 单独格式与跨源一致性校验
-python "{本目录}/scripts/validate_markdown_lists.py" "<文件.md>" [--baseline "<ir.json>"] [--fix]
+# 5. 单独格式（纯只读）与跨源一致性校验
+python "{本目录}/scripts/validate_markdown_lists.py" "<文件.md>" [--baseline "<ir.json>"]
 python "{本目录}/scripts/validate_excel_cases.py" "<文件.xlsx>" [--baseline "<ir.json>"]
 python "{本目录}/scripts/validate_xmind_cases.py" "<文件.xmind>" [--baseline "<ir.json>"]
 python "{本目录}/scripts/validate_traceability_bundle.py" --markdown "<文件.md>" --excel "<文件.xlsx>" [--xmind "<文件.xmind>"] [--baseline "<ir.json>"]
@@ -99,7 +99,7 @@ python "{本目录}/scripts/validate_traceability_bundle.py" --markdown "<文件
 - **缺少 `openpyxl`**：执行 `pip install -r "{本目录}/requirements.txt"`；若受限无法安装，可只输出 Markdown 与 XMind。
 - **找不到脚本路径**：请基于 `{本目录}`（`SKILL.md` 所在目录）调用 `scripts/...`，勿按业务项目工作目录拼接。
 - **目标文件被占用**：Excel/WPS/XMind 打开目标文件时写入会回滚并保留临时 IR；关闭占用程序后原样重跑命令即可。
-- **格式或一致性校验失败**：对照脚本报错提示修正后重跑；Markdown 列表编号或统计行/目录同步可用 `validate_markdown_lists.py --fix`，详见对应格式规范。
+- **格式或一致性校验失败**：对照脚本报错提示修正后重跑；列表编号、统计概览、目录或客户端另存缩略图均可用 `sync_artifacts.py --from-markdown / --from-excel / --from-xmind` 自动规范化，详见对应格式规范。
 
 ## 维护约定
 

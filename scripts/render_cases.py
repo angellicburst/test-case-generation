@@ -13,7 +13,7 @@ from case_baseline import (
     load_baseline_raw,
     prepare_render_ir,
 )
-from create_excel_cases import build_workbook_from_ir, save_workbook_atomic
+from render_excel_cases import build_workbook_from_ir, save_workbook_atomic
 from render_markdown_cases import render_markdown
 from render_xmind_cases import build_xmind_bytes, save_xmind_atomic
 from validate_traceability_bundle import summarize, validate_bundle
@@ -29,14 +29,12 @@ def build_render_ir(
     raw: Any,
     assign_ids: bool = False,
     id_prefix: str | None = None,
-    require_design_method: bool = False,
 ) -> tuple[dict[str, Any], list[str], list[str]]:
     """Normalize the IR, settle IDs and traceability links before rendering."""
     return prepare_render_ir(
         raw,
         assign_ids=assign_ids,
         id_prefix=id_prefix,
-        require_design_method=require_design_method,
     )
 
 
@@ -97,7 +95,6 @@ def main(argv: list[str] | None = None) -> int:
         raw,
         args.assign_ids,
         args.id_prefix,
-        require_design_method=excel_path is not None or xmind_path is not None,
     )
     if errors:
         print("渲染失败，未写出任何文件:", file=sys.stderr)
@@ -181,7 +178,7 @@ def main(argv: list[str] | None = None) -> int:
         ]
         if assigned:
             print(
-                f"提示：本次渲染分配了新 ID（{', '.join(assigned)}），未回写临时 IR；"
+                f"提示：本次渲染分配了新 ID（{'、'.join(assigned)}），未回写临时 IR；"
                 f"若保留 IR 继续维护，请先执行 case_baseline.py assign-ids "
                 f'--baseline "{baseline_path}" 固化。',
                 file=sys.stderr,

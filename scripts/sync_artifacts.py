@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Sync an edited Markdown document to Markdown, Excel and/or XMind atomically."""
+"""Sync an edited Markdown, Excel or XMind artifact in place and across formats atomically."""
 
 from __future__ import annotations
 
@@ -17,46 +17,56 @@ from case_baseline import (
     renumber_cases,
     validate_baseline,
 )
-from create_excel_cases import build_workbook_from_ir, save_workbook_atomic
+from render_excel_cases import build_workbook_from_ir, save_workbook_atomic
 from render_markdown_cases import render_markdown
 from render_xmind_cases import build_xmind_bytes, save_xmind_atomic
 from traceability_matrix import sync_traceability_from_cases
 from validate_traceability_bundle import summarize, validate_bundle
 from validation_utils import (
-    ALLOWED_DESIGN_METHODS,
     commit_files_atomic,
     configure_utf8_stdio,
     sibling_temp_path,
     write_text_atomic,
 )
 
-GATE_EXITS = (
-    "请选择其一：\n"
-    "1. 追加 --default-design-method 指定默认设计方法（如 等价类划分）；\n"
-    "2. 去掉 --excel 与 --xmind，仅同步 Markdown；\n"
-    "3. 先用 case_baseline.py export 导出 IR 补全 design_method，再用 render_cases.py 渲染。"
-)
-
 
 def prepare_sync_ir(
-    markdown_path: Path,
+    primary: str,
+    *,
+    markdown_path: Path | None = None,
     excel_path: Path | None = None,
+    xmind_path: Path | None = None,
     assign_ids: bool = False,
     renumber: bool = False,
     id_prefix: str | None = None,
-    default_design_method: str | None = None,
     sheet_name: str | None = None,
-    xmind_path: Path | None = None,
     allow_meta_change: bool = False,
 ) -> tuple[dict[str, Any], list[str], list[str], dict[str, str]]:
-    """Merge the artifacts and settle IDs, traceability links and design methods."""
-    excel_exists = excel_path is not None and excel_path.is_file()
-    xmind_exists = xmind_path is not None and xmind_path.is_file()
+    """Merge the artifacts from ``primary`` and settle IDs and traceability links."""
+    if primary not in ("markdown", "excel", "xmind"):
+        return {}, [f"不支持的主源格式: {primary}"], [], {}
+
+    md_input = (
+        markdown_path
+        if primary == "markdown" or (markdown_path is not None and markdown_path.is_file())
+        else None
+    )
+    excel_input = (
+        excel_path
+        if primary == "excel" or (excel_path is not None and excel_path.is_file())
+        else None
+    )
+    xmind_input = (
+        xmind_path
+        if primary == "xmind" or (xmind_path is not None and xmind_path.is_file())
+        else None
+    )
+
     ir, errors, warnings = merge_artifacts_to_ir(
-        md_path=markdown_path,
-        excel_path=excel_path if excel_exists else None,
-        xmind_path=xmind_path if xmind_exists else None,
-        primary="markdown",
+        md_path=md_input,
+        excel_path=excel_input,
+        xmind_path=xmind_input,
+        primary=primary,
         sheet_name=sheet_name or DEFAULT_SHEET_NAME,
         allow_unassigned_ids=assign_ids,
         strict_count=False,
@@ -64,9 +74,6 @@ def prepare_sync_ir(
     )
     if errors:
         return {}, errors, warnings, {}
-    if excel_path is None and xmind_path is None:
-        # Pure-Markdown sync writes no Excel/XMind, so design_method hints are noise.
-        warnings = [warning for warning in warnings if "design_method" not in warning]
 
     renumber_mapping: dict[str, str] = {}
     try:
@@ -95,36 +102,7 @@ def prepare_sync_ir(
             + "。请补充用例或删除该条目。"
         ], warnings, {}
 
-    needs_design_method = excel_path is not None or xmind_path is not None
-    if needs_design_method:
-        if default_design_method is not None and default_design_method not in ALLOWED_DESIGN_METHODS:
-            return {}, [
-                f"--default-design-method 必须为 {'、'.join(ALLOWED_DESIGN_METHODS)} 之一，"
-                f"实际为“{default_design_method}”。"
-            ], warnings, {}
-        invalid = [
-            case["id"] or "无 ID 用例"
-            for case in ir["cases"]
-            if case["design_method"] not in ALLOWED_DESIGN_METHODS
-        ]
-        if invalid:
-            if default_design_method is None:
-                return {}, [
-                    "以下用例缺少合法的 design_method，已拒绝写入: "
-                    + "、".join(invalid)
-                    + "。\n"
-                    + GATE_EXITS
-                ], warnings, {}
-            for case in ir["cases"]:
-                if case["design_method"] not in ALLOWED_DESIGN_METHODS:
-                    case["design_method"] = default_design_method
-            warnings[:] = [
-                warning
-                for warning in warnings
-                if not warning.startswith("以下用例缺少 design_method")
-            ]
-
-    errors = validate_baseline(ir, require_design_method=needs_design_method)
+    errors = validate_baseline(ir)
     if errors:
         return {}, errors, warnings, {}
     return ir, [], warnings, renumber_mapping
@@ -133,40 +111,72 @@ def prepare_sync_ir(
 def main(argv: list[str] | None = None) -> int:
     configure_utf8_stdio()
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--from-markdown", required=True, help="人工编辑后的 Markdown 文件")
-    parser.add_argument("--excel", help="既有或待生成的 Excel 文件")
-    parser.add_argument("--xmind", help="既有或待生成的 XMind (.xmind) 文件")
+    primary_group = parser.add_mutually_exclusive_group(required=True)
+    primary_group.add_argument("--from-markdown", help="人工编辑后的 Markdown 主源文件")
+    primary_group.add_argument("--from-excel", help="人工编辑后的 Excel (.xlsx) 主源文件")
+    primary_group.add_argument("--from-xmind", help="人工编辑后的 XMind (.xmind) 主源文件")
+    parser.add_argument("--markdown", help="既有或待生成的 Markdown 目标文件")
+    parser.add_argument("--excel", help="既有或待生成的 Excel 目标文件")
+    parser.add_argument("--xmind", help="既有或待生成的 XMind (.xmind) 目标文件")
     parser.add_argument("--assign-ids", action="store_true", help="为新增用例补号")
-    parser.add_argument("--renumber", action="store_true", help="首轮对外汇报前或用户明确要求定稿/重排时重排全部用例 ID")
-    parser.add_argument("--id-prefix", help="补号或重排使用的需求简写前缀")
-    parser.add_argument("--default-design-method", help="回填缺失设计方法时使用的默认值")
     parser.add_argument(
-        "--sheet-name", default=None, help="主工作表/主画布名称（仅用于定位既有文件或显式写回）"
+        "--renumber",
+        action="store_true",
+        help="首轮对外汇报前或用户明确要求定稿/重排时重排全部用例 ID",
+    )
+    parser.add_argument("--id-prefix", help="补号或重排使用的需求简写前缀")
+    parser.add_argument(
+        "--sheet-name", default=None, help="主工作表/主画布名称（涉及 Excel 或 XMind 时使用）"
     )
     parser.add_argument(
         "--update-meta",
         action="store_true",
-        help="允许以 Markdown 主源的元数据覆盖既有 Excel/XMind（打印 旧值 -> 新值）",
+        help="允许以主源的元数据覆盖既有目标产物（打印 旧值 -> 新值）",
     )
     args = parser.parse_args(argv)
 
+    if args.from_markdown and args.markdown:
+        parser.error("--from-markdown 与 --markdown 不得同时指定。")
+    if args.from_excel and args.excel:
+        parser.error("--from-excel 与 --excel 不得同时指定。")
+    if args.from_xmind and args.xmind:
+        parser.error("--from-xmind 与 --xmind 不得同时指定。")
+
+    if args.from_markdown:
+        primary = "markdown"
+        raw_md, raw_excel, raw_xmind = args.from_markdown, args.excel, args.xmind
+    elif args.from_excel:
+        primary = "excel"
+        raw_md, raw_excel, raw_xmind = args.markdown, args.from_excel, args.xmind
+    else:
+        primary = "xmind"
+        raw_md, raw_excel, raw_xmind = args.markdown, args.excel, args.from_xmind
+
+    markdown_path = Path(raw_md).expanduser().resolve() if raw_md else None
+    excel_path = Path(raw_excel).expanduser().resolve() if raw_excel else None
+    xmind_path = Path(raw_xmind).expanduser().resolve() if raw_xmind else None
+
+    needs_sheet_name = excel_path is not None or xmind_path is not None
+    involved_count = sum(
+        path is not None for path in (markdown_path, excel_path, xmind_path)
+    )
     if args.id_prefix is not None and not (args.assign_ids or args.renumber):
         parser.error("--id-prefix 仅可与 --assign-ids 或 --renumber 一起使用。")
-    if (
-        args.default_design_method is not None
-        or args.sheet_name is not None
-        or args.update_meta
-    ) and not (args.excel or args.xmind):
-        parser.error(
-            "--default-design-method、--sheet-name 与 --update-meta "
-            "仅可与 --excel 或 --xmind 一起使用。"
-        )
+    if args.sheet_name is not None and not needs_sheet_name:
+        parser.error("--sheet-name 仅在涉及 Excel 或 XMind 时使用。")
+    if args.update_meta and involved_count < 2:
+        parser.error("--update-meta 仅在涉及至少两种格式时使用。")
 
-    markdown_path = Path(args.from_markdown).expanduser().resolve()
-    excel_path = Path(args.excel).expanduser().resolve() if args.excel else None
-    xmind_path = Path(args.xmind).expanduser().resolve() if args.xmind else None
-    if not markdown_path.is_file():
-        print(f"Markdown 文件不存在: {markdown_path}", file=sys.stderr)
+    primary_path = {"markdown": markdown_path, "excel": excel_path, "xmind": xmind_path}[
+        primary
+    ]
+    assert primary_path is not None
+    primary_label = {"markdown": "Markdown", "excel": "Excel", "xmind": "XMind"}[primary]
+    if not primary_path.is_file():
+        print(f"{primary_label} 文件不存在: {primary_path}", file=sys.stderr)
+        return 1
+    if markdown_path is not None and markdown_path.exists() and markdown_path.is_dir():
+        print(f"Markdown 路径必须是文件路径: {markdown_path}", file=sys.stderr)
         return 1
     if excel_path is not None and excel_path.exists() and excel_path.is_dir():
         print(f"Excel 路径必须是文件路径: {excel_path}", file=sys.stderr)
@@ -176,14 +186,14 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     ir, errors, warnings, renumber_mapping = prepare_sync_ir(
-        markdown_path,
+        primary,
+        markdown_path=markdown_path,
         excel_path=excel_path,
+        xmind_path=xmind_path,
         assign_ids=args.assign_ids,
         renumber=args.renumber,
         id_prefix=args.id_prefix,
-        default_design_method=args.default_design_method,
         sheet_name=args.sheet_name,
-        xmind_path=xmind_path,
         allow_meta_change=args.update_meta,
     )
     if errors:
@@ -198,22 +208,21 @@ def main(argv: list[str] | None = None) -> int:
     staged_xmind: Path | None = None
     sheet_name = ir["meta"]["sheet_name"]
     try:
-        markdown_path.parent.mkdir(parents=True, exist_ok=True)
-        if excel_path is not None:
-            excel_path.parent.mkdir(parents=True, exist_ok=True)
-        if xmind_path is not None:
-            xmind_path.parent.mkdir(parents=True, exist_ok=True)
-        temp = sibling_temp_path(markdown_path)
-        write_text_atomic(temp, render_markdown(ir))
-        staged.append((markdown_path, temp))
-        staged_markdown = temp
+        if markdown_path is not None:
+            markdown_path.parent.mkdir(parents=True, exist_ok=True)
+            temp = sibling_temp_path(markdown_path)
+            write_text_atomic(temp, render_markdown(ir))
+            staged.append((markdown_path, temp))
+            staged_markdown = temp
 
         if excel_path is not None:
+            excel_path.parent.mkdir(parents=True, exist_ok=True)
             temp = sibling_temp_path(excel_path)
-            save_workbook_atomic(build_workbook_from_ir(ir), temp)
+            save_workbook_atomic(build_workbook_from_ir(ir, sheet_name=sheet_name), temp)
             staged.append((excel_path, temp))
             staged_excel = temp
         if xmind_path is not None:
+            xmind_path.parent.mkdir(parents=True, exist_ok=True)
             temp = sibling_temp_path(xmind_path)
             save_xmind_atomic(build_xmind_bytes(ir, sheet_name=sheet_name), temp)
             staged.append((xmind_path, temp))
@@ -270,7 +279,9 @@ def main(argv: list[str] | None = None) -> int:
     for warning in warnings:
         print(f"提示：{warning}", file=sys.stderr)
     cases, covered, pending = summarize(ir)
-    outputs = "、".join(str(path) for path in (markdown_path, excel_path, xmind_path) if path)
+    outputs = "、".join(
+        str(path) for path in (markdown_path, excel_path, xmind_path) if path
+    )
     print(
         f"同步完成 {outputs}：共 {cases} 条用例，"
         f"已覆盖追溯 {covered} 条，待确认 {pending} 条。"

@@ -6,18 +6,10 @@ from __future__ import annotations
 import argparse
 import json
 import re
-import stat
 import sys
-import zipfile
-import zlib
 from collections import Counter
 from pathlib import Path
 from typing import Any
-
-try:  # ``lzma`` is standard but may be unavailable on stripped builds.
-    import lzma as _lzma
-except ImportError:  # pragma: no cover - platform dependent
-    _lzma = None
 
 from traceability_matrix import (
     describe_traceability_mismatch,
@@ -35,7 +27,9 @@ from validation_utils import (
     escape_md_table_cell,
     is_valid_date_or_placeholder,
     normalize_list_items,
+    read_zip_archive_safe,
     split_md_table_row,
+    validate_excel_zip_safe,
     write_text_atomic,
 )
 
@@ -46,18 +40,17 @@ RESERVED_SHEET_NAMES = ("生成说明", "需求追溯", "待确认项")
 RESERVED_MODULE_NAMES = ("待确认项", "用例目录", "需求追溯")
 SHEET_NAME_INVALID_PATTERN = re.compile(r"[:\\/?*\[\]\r\n]")
 PLACEHOLDER_IDS = {"", "TC-NEW", "NEW"}
-ID_INVALID_PATTERN = re.compile(r"[\s,\[\]，]")
+ID_INVALID_PATTERN = re.compile(r"[\s,\[\]，、]")
 CASE_ID_PREFIX_PATTERN = re.compile(r"^TC-[A-Z0-9]{2,8}\Z", re.ASCII)
 CASE_ID_PATTERN = re.compile(r"^(TC-[A-Z0-9]{2,8})-(\d{3,})\Z", re.ASCII)
 TITLE_PATTERN = re.compile(r"^测试用例\s*-\s*(.+?)\s*-\s*\[(.+)\]\s*$")
-EXCEL_TITLE_MODULE_PATTERN = re.compile(r"^\[([^\]\r\n]+)\] ([^\r\n]+)$")
 CASE_TYPE_ORDER = {name: index for index, name in enumerate(ALLOWED_CASE_TYPES)}
 CASE_ID_IN_TITLE_PATTERN = re.compile(
     r"(?<![A-Za-z0-9])TC(?:-[A-Za-z0-9]+)*-\d+(?![A-Za-z0-9])",
     re.IGNORECASE | re.ASCII,
 )
 TITLE_LEADING_BRACKET_PATTERN = re.compile(r"^\[[^\]\r\n]+\]")
-MD_CATALOG_HEADERS = ("用例 ID", "模块", "用例标题", "优先级", "类型", "正反向")
+MD_CATALOG_HEADERS = ("用例 ID", "模块", "用例标题", "优先级", "用例类型", "用例性质")
 MD_STATS_PATTERN = re.compile(r"^>\s*共\s*(\d+)\s*条用例.*$")
 MD_PREAMBLE_FIELD_PATTERN = re.compile(r"^\*\*(覆盖范围|补充说明)\*\*[:：]?(.*)$")
 MD_CARD_FIELD_PATTERN = re.compile(r"^\*\*([^\r\n*]+)\*\*([:：]?)(.*)$")
@@ -78,10 +71,13 @@ UNSUPPORTED_FIELDS = ("备注", "前置条件", "后置清理")
 V2_HEADERS = (
     "追溯 ID",
     "用例 ID",
+    "模块",
+    "子模块",
     "用例标题",
     "用例类型",
-    "设计方法",
+    "用例性质",
     "优先级",
+    "设计方法",
     "前置操作",
     "测试数据",
     "测试步骤",
@@ -89,11 +85,19 @@ V2_HEADERS = (
     "后置操作",
 )
 COVERED_HEADERS = ("追溯 ID", "来源", "定位", "规则", "关联用例")
-COVERED_HEADERS_ID = ("追溯 ID", "来源", "定位", "规则", "关联用例 ID")
 PENDING_HEADERS = ("追溯 ID", "来源", "定位", "未明确项", "当前测试假设", "确认问题")
-INFO_LABELS = ("需求名称", "上线日期", "用例数量", "覆盖范围", "补充说明")
+INFO_LABELS = (
+    "需求名称",
+    "上线日期",
+    "用例数量",
+    "模块数量",
+    "优先级分布",
+    "用例性质分布",
+    "待确认项数",
+    "覆盖范围",
+    "补充说明",
+)
 
-XMIND_CASE_TITLE_PATTERN = re.compile(r"^\[([^\]\r\n]+)\]\s+(正向|反向)-(.+)$")
 XMIND_COUNT_LABEL_PATTERN = re.compile(r"^用例数量[:：]\s*(\d+)\s*条$")
 XMIND_TRACE_LABEL_PATTERN = re.compile(r"^追溯[:：]\s*(.+?)\s*$")
 XMIND_COVERED_COUNT_PATTERN = re.compile(r"^已覆盖[:：]\s*(\d+)\s*条$")
@@ -108,18 +112,6 @@ XMIND_RATIO_MIN_UNCOMPRESSED = 2 * 1024 * 1024
 XMIND_MAX_COMPRESSION_RATIO = 200
 XMIND_MAX_TOPIC_DEPTH = 6
 XMIND_STRUCTURE_RIGHT = "org.xmind.ui.logic.right"
-# Corrupt or unsupported compressed streams must become Chinese errors, not
-# Python tracebacks (A2 / section 4 CLI contract).
-XMIND_DECOMPRESS_ERRORS: tuple[type[BaseException], ...] = (
-    zipfile.BadZipFile,
-    RuntimeError,
-    OSError,
-    EOFError,
-    NotImplementedError,
-    zlib.error,
-)
-if _lzma is not None:
-    XMIND_DECOMPRESS_ERRORS += (_lzma.LZMAError,)
 
 
 def _text(value: Any) -> str:
@@ -195,7 +187,7 @@ def validate_case_id(case_id: Any) -> str | None:
     if CASE_ID_PATTERN.match(text):
         return None
     if ID_INVALID_PATTERN.search(text):
-        return f"用例 ID '{text}' 含非法字符（空白、逗号或方括号）。"
+        return f"用例 ID '{text}' 含非法字符（空白、逗号、顿号或方括号）。"
     return (
         f"用例 ID '{text}' 不符合格式 {CASE_ID_FORMAT_HINT}"
         "（需求简写为 2~8 位大写字母或数字）。"
@@ -289,10 +281,8 @@ def load_baseline_raw(path: str | Path) -> Any:
 
 def validate_baseline(
     payload: Any,
-    require_design_method: bool = False,
     allow_unassigned_ids: bool = False,
     require_finalized_traceability: bool = True,
-    require_tree_fields: bool = True,
     check_traceability_links: bool = True,
     allow_unsettled_coverage: bool = False,
 ) -> list[str]:
@@ -427,7 +417,7 @@ def validate_baseline(
                 errors.append(f"用例 ID 重复: '{case_id}'。")
             seen_ids.add(case_id)
 
-        if require_tree_fields and not case["module"]:
+        if not case["module"]:
             errors.append(f"{label}（{case_id or '无 ID'}）的 module 不能为空。")
         if case["module"]:
             if _has_newline(case["module"]):
@@ -441,7 +431,7 @@ def validate_baseline(
                 )
             if case["module"] in ALLOWED_CASE_TYPES:
                 errors.append(
-                    f"{label}（{case_id or '无 ID'}）的 module 不能使用测试类型名"
+                    f"{label}（{case_id or '无 ID'}）的 module 不能使用用例类型名"
                     f"“{case['module']}”，请填写具体业务功能模块名"
                     f"（若业务本身涉及该类型管理，请写全称如“{case['module']}管理”）。"
                 )
@@ -449,7 +439,7 @@ def validate_baseline(
             errors.append(
                 f"{label}（{case_id}）的 type 必须为 {'、'.join(ALLOWED_CASE_TYPES)} 之一。"
             )
-        if require_tree_fields and case["polarity"] not in ALLOWED_POLARITIES:
+        if case["polarity"] not in ALLOWED_POLARITIES:
             errors.append(
                 f"{label}（{case_id}）的 polarity 必须为 {' / '.join(ALLOWED_POLARITIES)}。"
             )
@@ -471,9 +461,9 @@ def validate_baseline(
                 )
             if case["group"] in ALLOWED_CASE_TYPES:
                 errors.append(
-                    f"{label}（{case_id or '无 ID'}）的 group 不能使用测试类型名"
+                    f"{label}（{case_id or '无 ID'}）的 group 不能使用用例类型名"
                     f"“{case['group']}”，请填写具体业务子模块名"
-                    f"（无子模块时留空，测试类型请写在用例的 type / [测试类型] 标签中；"
+                    f"（无子模块时留空，用例类型请写在用例的 type 字段中；"
                     f"若业务本身涉及该类型管理，请写全称如“{case['group']}管理”）。"
                 )
 
@@ -523,17 +513,9 @@ def validate_baseline(
                         f"无测试数据请写 []；若确为业务枚举取值请注明字段名（如 [\"类型：{items[0]}\"]）。"
                     )
 
-        if require_design_method:
-            if not case["design_method"]:
-                errors.append(
-                    f"{label}（{case_id}）缺少 design_method，生成 Excel/XMind 时必须填写。"
-                )
-            elif case["design_method"] not in ALLOWED_DESIGN_METHODS:
-                errors.append(
-                    f"{label}（{case_id}）的 design_method 必须为 "
-                    f"{'、'.join(ALLOWED_DESIGN_METHODS)} 之一。"
-                )
-        elif case["design_method"] and case["design_method"] not in ALLOWED_DESIGN_METHODS:
+        if not case["design_method"]:
+            errors.append(f"{label}（{case_id}）缺少 design_method，所有格式均必须填写。")
+        elif case["design_method"] not in ALLOWED_DESIGN_METHODS:
             errors.append(
                 f"{label}（{case_id}）的 design_method 必须为 "
                 f"{'、'.join(ALLOWED_DESIGN_METHODS)} 之一。"
@@ -579,7 +561,7 @@ def validate_baseline(
     if not check_traceability_links:
         return errors
 
-    ordered_cases = canonical_tree_order(cases) if require_tree_fields else cases
+    ordered_cases = canonical_tree_order(cases)
     expected_links: dict[str, list[str]] = {trace_id: [] for trace_id in entries}
     for case in ordered_cases:
         refs = case["traceability_refs"]
@@ -638,22 +620,16 @@ def describe_meta_notes_differences(
     other: Any,
     base_label: str = "Markdown",
     other_label: str = "Excel",
-    skip_empty_markdown: bool = False,
 ) -> list[str]:
     """Compare root notes (coverage/notes), which ``describe_ir_differences`` skips."""
     if not isinstance(base, dict) or not isinstance(other, dict):
         return []
     base_meta = normalize_meta(base.get("meta"))
     other_meta = normalize_meta(other.get("meta"))
-    is_markdown_side = "Markdown" in (base_label, other_label)
     errors: list[str] = []
     for field, label in META_NOTE_FIELDS:
         base_value = base_meta[field]
         other_value = other_meta[field]
-        if skip_empty_markdown and is_markdown_side:
-            md_value = base_value if base_label == "Markdown" else other_value
-            if not md_value:
-                continue
         if base_value != other_value:
             errors.append(
                 f"根备注{label}不一致：{base_label}={_short(base_value)}，"
@@ -683,18 +659,9 @@ def describe_ir_differences(
     other: Any,
     base_label: str = "Markdown",
     other_label: str = "Excel",
-    include_tree_fields: bool = True,
-    include_design_method: bool = True,
-    compare_case_order: bool = True,
-    skip_empty_markdown_design_method: bool = False,
 ) -> list[str]:
-    """Compare requirement name/release date metadata, cases (including module),
-    and traceability entries.
-
-    When ``skip_empty_markdown_design_method=True``, an empty ``design_method`` on
-    the Markdown side (when optional ``design_method`` is omitted in Markdown)
-    does not trigger a mismatch against Excel/XMind/IR, while a non-empty value
-    is still compared strictly.
+    """Compare requirement name/release date metadata, all case fields/order,
+    and traceability entries across formats or against a baseline IR.
     """
     base_ir = normalize_baseline(base)
     other_ir = normalize_baseline(other)
@@ -721,29 +688,19 @@ def describe_ir_differences(
             errors.append(f"{other_label} 缺少用例: {', '.join(missing)}。")
         if extra:
             errors.append(f"{other_label} 多出用例: {', '.join(extra)}。")
-    elif compare_case_order and base_ids != other_ids:
+    elif base_ids != other_ids:
         errors.append(
             f"用例顺序不一致：{base_label}=[{', '.join(base_ids)}]，"
             f"{other_label}=[{', '.join(other_ids)}]。"
         )
 
-    fields = CASE_COMPARE_FIELDS + (TREE_COMPARE_FIELDS if include_tree_fields else ())
-    if not include_design_method:
-        fields = tuple(field for field in fields if field != "design_method")
-    skip_md_empty_dm = skip_empty_markdown_design_method and "Markdown" in (
-        base_label,
-        other_label,
-    )
+    fields = CASE_COMPARE_FIELDS + TREE_COMPARE_FIELDS
     other_cases = {case["id"]: case for case in other_ir["cases"]}
     for case in base_ir["cases"]:
         counterpart = other_cases.get(case["id"])
         if counterpart is None:
             continue
         for field in fields:
-            if field == "design_method" and skip_md_empty_dm:
-                md_val = case[field] if base_label == "Markdown" else counterpart[field]
-                if not md_val:
-                    continue
             if case[field] != counterpart[field]:
                 errors.append(
                     f"用例 {case['id']} 的 {field} 不一致："
@@ -935,7 +892,6 @@ def prepare_render_ir(
     raw: Any,
     assign_ids: bool = False,
     id_prefix: str | None = None,
-    require_design_method: bool = False,
 ) -> tuple[dict[str, Any], list[str], list[str]]:
     """Validate the draft IR, settle IDs and traceability, then validate again.
 
@@ -968,7 +924,7 @@ def prepare_render_ir(
         return {}, sync_errors, warnings
     ir["traceability"] = canonical_traceability_order(list(entries.values()))
 
-    errors = validate_baseline(ir, require_design_method=require_design_method)
+    errors = validate_baseline(ir)
     if errors:
         return {}, errors, warnings
     return ir, [], warnings
@@ -984,7 +940,7 @@ def _iter_raw_traceability_entries(raw: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def prepare_baseline_for_comparison(
-    raw: Any, require_design_method: bool = False
+    raw: Any,
 ) -> tuple[dict[str, Any], list[str]]:
     """Validate and canonicalize a final or draft IR for artifact comparison."""
     if not isinstance(raw, dict):
@@ -1000,7 +956,7 @@ def prepare_baseline_for_comparison(
         for entry in raw_entries
     )
     if not is_draft:
-        errors = validate_baseline(raw, require_design_method=require_design_method)
+        errors = validate_baseline(raw)
         if errors:
             return {}, errors
         ir = normalize_baseline(raw)
@@ -1008,9 +964,7 @@ def prepare_baseline_for_comparison(
         ir["traceability"] = canonical_traceability_order(ir["traceability"])
         return ir, []
 
-    ir, errors, _warnings = prepare_render_ir(
-        raw, assign_ids=False, require_design_method=require_design_method
-    )
+    ir, errors, _warnings = prepare_render_ir(raw, assign_ids=False)
     if errors:
         return {}, errors
 
@@ -1168,12 +1122,10 @@ def _parse_pending_table(rows: list[list[str]], errors: list[str]) -> list[dict[
     return entries
 
 
-def format_markdown_stats_line(
+def compute_case_stats(
     cases: list[dict[str, Any]], pending_count: int = 0
-) -> str:
-    """Build the overview blockquote summary line for card Markdown."""
-    if not cases and pending_count <= 0:
-        return "> 共 0 条用例（0 个模块）"
+) -> dict[str, Any]:
+    """Compute unified overview counts and priority/polarity distributions."""
     modules = {
         str(case.get("module") or "").strip()
         for case in cases
@@ -1191,14 +1143,48 @@ def format_markdown_stats_line(
         for pol in ALLOWED_POLARITIES
         if pol_counts.get(pol, 0) > 0
     ]
-    segments = [f"> 共 {len(cases)} 条用例（{len(modules)} 个模块）"]
-    if prio_parts:
-        segments.append(" · ".join(prio_parts))
-    if pol_parts:
-        segments.append(" · ".join(pol_parts))
-    if pending_count > 0:
-        segments.append(f"待确认 {pending_count} 项")
+    return {
+        "case_count": len(cases),
+        "module_count": len(modules),
+        "priority_summary": " · ".join(prio_parts),
+        "polarity_summary": " · ".join(pol_parts),
+        "pending_count": max(int(pending_count), 0),
+    }
+
+
+def format_markdown_stats_line(
+    cases: list[dict[str, Any]], pending_count: int = 0
+) -> str:
+    """Build the overview blockquote summary line for card Markdown."""
+    stats = compute_case_stats(cases, pending_count)
+    if stats["case_count"] == 0 and stats["pending_count"] <= 0:
+        return "> 共 0 条用例（0 个模块）"
+    segments = [f"> 共 {stats['case_count']} 条用例（{stats['module_count']} 个模块）"]
+    if stats["priority_summary"]:
+        segments.append(stats["priority_summary"])
+    if stats["polarity_summary"]:
+        segments.append(stats["polarity_summary"])
+    if stats["pending_count"] > 0:
+        segments.append(f"待确认 {stats['pending_count']} 项")
     return " ｜ ".join(segments)
+
+
+def format_xmind_root_labels(
+    cases: list[dict[str, Any]], pending_count: int = 0
+) -> list[str]:
+    """Build comma-free multi-dimensional root topic labels for XMind."""
+    stats = compute_case_stats(cases, pending_count)
+    labels = [
+        f"用例数量: {stats['case_count']} 条",
+        f"模块数量: {stats['module_count']} 个",
+    ]
+    if stats["priority_summary"]:
+        labels.append(f"优先级: {stats['priority_summary']}")
+    if stats["polarity_summary"]:
+        labels.append(f"用例性质: {stats['polarity_summary']}")
+    if stats["pending_count"] > 0:
+        labels.append(f"待确认: {stats['pending_count']} 项")
+    return labels
 
 
 def build_markdown_catalog_rows(cases: list[dict[str, Any]]) -> list[list[str]]:
@@ -1233,6 +1219,71 @@ def _looks_like_card_id_token(token: str) -> bool:
     )
 
 
+def _split_case_id_and_title(
+    raw_text: str,
+    context: str,
+    allow_unassigned_ids: bool,
+    errors: list[str],
+    *,
+    format_hint: str = "{ID} {标题}",
+    check_outer_whitespace: bool = False,
+) -> tuple[str, str]:
+    stripped_rest = raw_text.strip()
+    if not stripped_rest:
+        errors.append(f"{context}：用例标题不能为空。")
+        return "", ""
+
+    bracket_match = re.match(r"^\[([^\]\r\n]+)\](.*)$", stripped_rest)
+    if bracket_match:
+        inner = bracket_match.group(1).strip()
+        if _looks_like_card_id_token(inner) or inner in ALLOWED_CASE_TYPES:
+            errors.append(
+                f"{context}：用例标题不得使用方括号“[{inner}]”，请写成“{format_hint}”。"
+            )
+            after = bracket_match.group(2).strip()
+            return (inner if _looks_like_card_id_token(inner) else ""), after
+
+    parts = stripped_rest.split(None, 1)
+    first_tok = parts[0]
+    if _looks_like_card_id_token(first_tok):
+        case_id = first_tok
+        if len(parts) == 1:
+            errors.append(f"{context}：用例标题缺少标题正文。")
+            case_title = ""
+        else:
+            split_match = re.match(r"^[ \t]*\S+[ \t](.*)$", raw_text)
+            raw_title = split_match.group(1) if split_match else parts[1]
+            if check_outer_whitespace and raw_title != raw_title.strip():
+                errors.append(f"{context}：用例标题不得包含首尾空白。")
+            case_title = raw_title.strip()
+        if case_id in ("TC-NEW", "NEW") and not allow_unassigned_ids:
+            errors.append(
+                f"{context}：标题存在占位用例 ID '{case_id}'，请先执行 --assign-ids。"
+            )
+    else:
+        case_id = ""
+        if check_outer_whitespace and raw_text != stripped_rest:
+            errors.append(f"{context}：用例标题不得包含首尾空白。")
+        case_title = stripped_rest
+        if not allow_unassigned_ids:
+            errors.append(
+                f"{context}：用例标题缺少用例 ID（如需先补号请使用 --assign-ids）。"
+            )
+
+    if case_title:
+        title_hit = CASE_ID_IN_TITLE_PATTERN.search(case_title)
+        if title_hit:
+            errors.append(
+                f"{context}：用例标题不得包含用例 ID '{title_hit.group(0)}'，"
+                "请移至标题行首或先移除。"
+            )
+        if re.match(r"^(?:正向|反向)-", case_title):
+            errors.append(
+                f"{context}：用例标题不得以“正向-”或“反向-”开头（请将用例性质写在属性/标签中）。"
+            )
+    return case_id, case_title
+
+
 def _split_card_heading(
     raw_line: str,
     line_no: int,
@@ -1246,56 +1297,14 @@ def _split_card_heading(
         errors.append(f"第 {line_no} 行：卡片标题格式错误（{hashes} 后须有空格与标题）。")
         return "", ""
     rest = match.group(3)
-    if not rest.strip():
-        errors.append(f"第 {line_no} 行：用例标题不能为空。")
-        return "", ""
-
-    stripped_rest = rest.strip()
-    bracket_match = re.match(r"^\[([^\]\r\n]+)\](.*)$", stripped_rest)
-    if bracket_match:
-        inner = bracket_match.group(1).strip()
-        if _looks_like_card_id_token(inner) or inner in ALLOWED_CASE_TYPES:
-            errors.append(
-                f"第 {line_no} 行：卡片标题不得使用方括号“[{inner}]”，请写成“{hashes} {{ID}} {{标题}}”。"
-            )
-            after = bracket_match.group(2).strip()
-            return (inner if _looks_like_card_id_token(inner) else ""), after
-
-    parts = stripped_rest.split(None, 1)
-    first_tok = parts[0]
-    if _looks_like_card_id_token(first_tok):
-        case_id = first_tok
-        if len(parts) == 1:
-            errors.append(f"第 {line_no} 行：用例标题缺少标题正文。")
-            case_title = ""
-        else:
-            split_match = re.match(r"^[ \t]*\S+[ \t](.*)$", rest)
-            raw_title = split_match.group(1) if split_match else parts[1]
-            if raw_title != raw_title.strip():
-                errors.append(f"第 {line_no} 行：用例标题不得包含首尾空白。")
-            case_title = raw_title.strip()
-        if case_id in ("TC-NEW", "NEW") and not allow_unassigned_ids:
-            errors.append(
-                f"第 {line_no} 行：标题存在占位用例 ID '{case_id}'，请先执行 --assign-ids。"
-            )
-    else:
-        case_id = ""
-        if rest != stripped_rest:
-            errors.append(f"第 {line_no} 行：用例标题不得包含首尾空白。")
-        case_title = stripped_rest
-        if not allow_unassigned_ids:
-            errors.append(
-                f"第 {line_no} 行：用例标题缺少用例 ID（如需先补号请使用 --assign-ids）。"
-            )
-
-    if case_title:
-        title_hit = CASE_ID_IN_TITLE_PATTERN.search(case_title)
-        if title_hit:
-            errors.append(
-                f"第 {line_no} 行：用例标题不得包含用例 ID '{title_hit.group(0)}'，"
-                "请移至标题行首或先移除。"
-            )
-    return case_id, case_title
+    return _split_case_id_and_title(
+        rest,
+        f"第 {line_no} 行",
+        allow_unassigned_ids,
+        errors,
+        format_hint=f"{hashes} {{ID}} {{标题}}",
+        check_outer_whitespace=True,
+    )
 
 
 def _parse_card_attr_line(
@@ -1306,7 +1315,8 @@ def _parse_card_attr_line(
     stripped = raw_line.strip()
     if not stripped.startswith(">"):
         errors.append(
-            f"第 {line_no} 行：用例标题下首个非空行必须是属性行“> 优先级 · 类型 · 正反向[ · 设计方法] · 追溯: TRACE-ID”。"
+            f"第 {line_no} 行：用例标题下首个非空行必须是属性行"
+            "“> 优先级 · 用例类型 · 用例性质 · 设计方法 · 追溯: TRACE-ID”。"
         )
         return "", "", "", "", []
 
@@ -1350,13 +1360,13 @@ def _parse_card_attr_line(
             continue
         if token in ALLOWED_CASE_TYPES:
             if case_type:
-                errors.append(f"第 {line_no} 行：属性行中的测试类型重复出现。")
+                errors.append(f"第 {line_no} 行：属性行中的用例类型重复出现。")
             else:
                 case_type = token
             continue
         if token in ALLOWED_POLARITIES:
             if polarity:
-                errors.append(f"第 {line_no} 行：属性行中的正反向标记重复出现。")
+                errors.append(f"第 {line_no} 行：属性行中的用例性质标记重复出现。")
             else:
                 polarity = token
             continue
@@ -1368,15 +1378,19 @@ def _parse_card_attr_line(
             continue
         errors.append(
             f"第 {line_no} 行：属性行包含无法识别的标记“{token}”"
-            "（合法格式：> P0..P4 · 测试类型 · 正向/反向[ · 设计方法] · 追溯: TRACE-ID）。"
+            "（合法格式：> P0..P4 · 用例类型 · 用例性质 · 设计方法 · 追溯: TRACE-ID）。"
         )
 
     if not priority:
         errors.append(f"第 {line_no} 行：属性行缺少优先级（P0..P4）。")
     if not case_type:
-        errors.append(f"第 {line_no} 行：属性行缺少测试类型。")
+        errors.append(f"第 {line_no} 行：属性行缺少用例类型。")
     if not polarity:
-        errors.append(f"第 {line_no} 行：属性行缺少正反向标记（正向/反向）。")
+        errors.append(f"第 {line_no} 行：属性行缺少用例性质（正向/反向）。")
+    if not design_method:
+        errors.append(
+            f"第 {line_no} 行：属性行缺少设计方法（合法值：{'、'.join(ALLOWED_DESIGN_METHODS)}）。"
+        )
     if not saw_trace:
         errors.append(f"第 {line_no} 行：属性行缺少“追溯: TRACE-ID”。")
 
@@ -1829,7 +1843,7 @@ def parse_markdown_text(
                 if not is_ungrouped_case:
                     if seen_ungrouped_in_module:
                         errors.append(
-                            f"第 {line_no} 行：模块“{module_name}”下的无分组用例必须排在具名子模块之后。"
+                            f"第 {line_no} 行：模块“{module_name}”下的无子模块用例必须排在具名子模块之后。"
                         )
                     current_group = heading_body
                     current_group_ln = line_no
@@ -1925,7 +1939,7 @@ def parse_markdown_text(
             errors.append(f"第 {module_ln} 行：功能模块“{module_name}”下没有任何用例。")
         for grp_name, grp_ln in group_nodes:
             if grp_ln not in used_group_lines and grp_ln not in malformed_occupied_groups:
-                errors.append(f"第 {grp_ln} 行：分组“{grp_name}”下没有任何用例。")
+                errors.append(f"第 {grp_ln} 行：子模块“{grp_name}”下没有任何用例。")
 
     if require_non_empty_cases and not cases and not malformed_case_detected:
         errors.append("文档未包含任何有效用例（cases 必须为非空数组）。")
@@ -1948,14 +1962,10 @@ def parse_markdown_text(
         expected_catalog = build_markdown_catalog_rows(cases)
         if catalog_rows != expected_catalog:
             (errors if strict_count else warnings).append(
-                "用例目录与正文用例不一致（请使用 validate_markdown_lists.py --fix 或 sync_artifacts.py 同步刷新）。"
+                "用例目录与正文用例不一致（请使用 sync_artifacts.py --from-markdown 同步刷新）。"
             )
 
     entries = covered_entries + pending_entries
-    if any(not case["design_method"] for case in cases):
-        warnings.append(
-            "部分或全部用例缺少设计方法（design_method），导出或同步 Excel/XMind 前需补充。"
-        )
 
     ir = {
         "schema_version": SCHEMA_VERSION,
@@ -2007,20 +2017,6 @@ def _sheet_headers(ws: Any, row: int, count: int) -> tuple[str, ...]:
     return tuple(_cell_text(ws.cell(row=row, column=column).value) for column in range(1, count + 1))
 
 
-def format_excel_case_title(module: str, title: str) -> str:
-    return f"[{module}] {title}"
-
-
-def split_excel_case_title(raw_title: str) -> tuple[str, str]:
-    match = EXCEL_TITLE_MODULE_PATTERN.match(raw_title)
-    if not match:
-        return "", raw_title
-    module, title = (part.strip() for part in match.groups())
-    if not module or not title:
-        return "", raw_title
-    return module, title
-
-
 def _parse_info_sheet(workbook: Any, errors: list[str]) -> dict[str, Any]:
     if "生成说明" not in workbook.sheetnames:
         errors.append("工作簿缺少“生成说明”工作表。")
@@ -2046,7 +2042,10 @@ def _parse_info_sheet(workbook: Any, errors: list[str]) -> dict[str, Any]:
 
 
 def _parse_v2_case_sheet(
-    ws: Any, errors: list[str], warnings: list[str]
+    ws: Any,
+    errors: list[str],
+    *,
+    allow_unassigned_ids: bool = False,
 ) -> list[dict[str, Any]]:
     headers = _sheet_headers(ws, 2, len(V2_HEADERS))
     if headers != V2_HEADERS:
@@ -2068,40 +2067,36 @@ def _parse_v2_case_sheet(
             parse_trace_id_list(_cell_text(values[0])) if _cell_text(values[0]) else ([], [])
         )
         errors.extend(f"主工作表第 {row} 行：{message}" for message in trace_errors)
-        raw_title = _cell_text(values[2])
-        module, title = split_excel_case_title(raw_title) if raw_title else ("", "")
-        if raw_title and not module:
+        case_id = _cell_text(values[1])
+        if case_id in PLACEHOLDER_IDS and not allow_unassigned_ids:
             errors.append(
-                f"主工作表第 {row} 行：用例标题必须为“[模块] 用例标题”格式。"
+                f"主工作表第 {row} 行：存在占位或缺失用例 ID '{case_id}'，请先执行 --assign-ids。"
             )
-            title = raw_title
         cases.append(
             {
-                "id": _cell_text(values[1]),
-                "module": module,
-                "type": _cell_text(values[3]),
-                "group": "",
-                "polarity": "",
-                "title": title,
-                "design_method": _cell_text(values[4]),
-                "priority": _cell_text(values[5]),
-                "pre_operations": normalize_list_items(values[6]),
-                "test_data": normalize_list_items(values[7]),
-                "steps": normalize_list_items(values[8]),
-                "expected_results": normalize_list_items(values[9]),
-                "post_operations": normalize_list_items(values[10]),
+                "id": case_id,
+                "module": _cell_text(values[2]),
+                "group": _cell_text(values[3]),
+                "title": _cell_text(values[4]),
+                "type": _cell_text(values[5]),
+                "polarity": _cell_text(values[6]),
+                "priority": _cell_text(values[7]),
+                "design_method": _cell_text(values[8]),
+                "pre_operations": normalize_list_items(values[9]),
+                "test_data": normalize_list_items(values[10]),
+                "steps": normalize_list_items(values[11]),
+                "expected_results": normalize_list_items(values[12]),
+                "post_operations": normalize_list_items(values[13]),
                 "traceability_refs": trace_ids,
             }
         )
-    if any(not case["polarity"] for case in cases):
-        warnings.append("Excel 不包含正向/反向信息，请在导出的 IR 中补充 polarity。")
     return cases
 
 
 def _parse_traceability_sheet(
     ws: Any, status: str, errors: list[str]
 ) -> list[dict[str, Any]]:
-    expected = COVERED_HEADERS_ID if status == "已覆盖" else PENDING_HEADERS
+    expected = COVERED_HEADERS if status == "已覆盖" else PENDING_HEADERS
     headers = _sheet_headers(ws, 2, len(expected))
     if headers != expected:
         errors.append(f"“{ws.title}”第 2 行表头必须为：{' | '.join(expected)}。")
@@ -2170,9 +2165,10 @@ def _duplicate_trace_id_errors(
 def parse_excel_to_ir(
     excel_path: str | Path,
     sheet_name: str = "测试用例",
+    allow_unassigned_ids: bool = False,
 ) -> tuple[dict[str, Any], list[str], list[str]]:
     ir, errors, warnings, _sheetnames = _parse_excel_with_sheets(
-        excel_path, sheet_name=sheet_name
+        excel_path, sheet_name=sheet_name, allow_unassigned_ids=allow_unassigned_ids
     )
     return ir, errors, warnings
 
@@ -2180,8 +2176,12 @@ def parse_excel_to_ir(
 def _parse_excel_with_sheets(
     excel_path: str | Path,
     sheet_name: str = "测试用例",
+    allow_unassigned_ids: bool = False,
 ) -> tuple[dict[str, Any], list[str], list[str], list[str]]:
     path = Path(excel_path)
+    zip_errors = validate_excel_zip_safe(path)
+    if zip_errors:
+        return {}, zip_errors, [], []
     openpyxl = _require_openpyxl()
     if openpyxl is None:
         return {}, [
@@ -2209,7 +2209,9 @@ def _parse_excel_with_sheets(
         meta.setdefault("title", "")
 
         if headers == V2_HEADERS:
-            cases = _parse_v2_case_sheet(ws, errors, warnings)
+            cases = _parse_v2_case_sheet(
+                ws, errors, allow_unassigned_ids=allow_unassigned_ids
+            )
         else:
             return {}, [
                 f"无法识别的工作表表头：{' | '.join(headers)}。"
@@ -2239,91 +2241,18 @@ def _parse_excel_with_sheets(
 # ---------------------------------------------------------------------------
 
 
-def _bad_xmind_entry_path(name: str) -> bool:
-    if not name or "\x00" in name:
-        return True
-    if name.startswith(("/", "\\")):
-        return True
-    normalized = name.replace("\\", "/")
-    if ":" in normalized:
-        return True
-    return ".." in normalized.split("/")
-
-
 def read_xmind_archive_safe(path: str | Path) -> tuple[dict[str, bytes], list[str]]:
-    """Read a ``.xmind`` archive under security limits.
-
-    This only enforces ZIP safety limits and malicious-path/encryption/duplicate
-    rejection. It deliberately does *not* enforce the 3-file whitelist: files
-    re-saved by a real XMind client may carry thumbnails or resource entries and
-    must still be readable by ``export`` / ``inspect`` (REV-01). The strict
-    whitelist lives in ``validate_xmind_cases``.
-    """
-    source = Path(path)
-    errors: list[str] = []
-    if not source.is_file():
-        return {}, [f"文件不存在: {source}"]
-    entries: dict[str, bytes] = {}
-    try:
-        archive = zipfile.ZipFile(source)
-    except (ValueError, *XMIND_DECOMPRESS_ERRORS) as exc:
-        return {}, [f"无法读取 XMind 文件: {source}（{exc}）"]
-    with archive:
-        infos = archive.infolist()
-        if len(infos) > XMIND_MAX_ENTRIES:
-            return {}, [
-                f"超出安全大小或压缩比限制：条目数 {len(infos)} 超过 {XMIND_MAX_ENTRIES}。"
-            ]
-        names = [info.filename for info in infos]
-        if len(names) != len(set(names)):
-            return {}, ["归档中存在重复条目，拒绝解析。"]
-        for info in infos:
-            if info.flag_bits & 0x1:
-                return {}, ["归档包含加密条目，拒绝解析。"]
-            if _bad_xmind_entry_path(info.filename):
-                return {}, [f"归档包含非法归档路径: {info.filename}"]
-            if stat.S_ISLNK(info.external_attr >> 16):
-                return {}, [f"归档包含非法归档路径: {info.filename}"]
-
-        total = 0
-        for info in infos:
-            if info.is_dir():
-                continue
-            size = 0
-            chunks: list[bytes] = []
-            try:
-                with archive.open(info) as handle:
-                    while True:
-                        chunk = handle.read(1024 * 1024)
-                        if not chunk:
-                            break
-                        size += len(chunk)
-                        total += len(chunk)
-                        if size > XMIND_MAX_ENTRY_BYTES:
-                            return {}, [
-                                "超出安全大小或压缩比限制："
-                                f"{info.filename} 解压后超过单条上限。"
-                            ]
-                        if total > XMIND_MAX_TOTAL_BYTES:
-                            return {}, [
-                                "超出安全大小或压缩比限制：归档解压总量超过上限。"
-                            ]
-                        chunks.append(chunk)
-            except XMIND_DECOMPRESS_ERRORS as exc:
-                return {}, [f"无法读取 XMind 文件: {source}（{exc}）"]
-            if (
-                info.compress_type != zipfile.ZIP_STORED
-                and size > XMIND_RATIO_MIN_UNCOMPRESSED
-                and info.compress_size > 0
-                and size / info.compress_size > XMIND_MAX_COMPRESSION_RATIO
-            ):
-                return {}, [
-                    "超出安全大小或压缩比限制："
-                    f"{info.filename} 压缩比 {size / info.compress_size:.1f} 超过 "
-                    f"{XMIND_MAX_COMPRESSION_RATIO}。"
-                ]
-            entries[info.filename] = b"".join(chunks)
-    return entries, errors
+    """Read a ``.xmind`` archive under shared ZIP security limits."""
+    return read_zip_archive_safe(
+        path,
+        file_label="XMind",
+        max_entries=XMIND_MAX_ENTRIES,
+        max_entry_bytes=XMIND_MAX_ENTRY_BYTES,
+        max_total_bytes=XMIND_MAX_TOTAL_BYTES,
+        max_compression_ratio=XMIND_MAX_COMPRESSION_RATIO,
+        ratio_min_uncompressed=XMIND_RATIO_MIN_UNCOMPRESSED,
+        collect_entries=True,
+    )
 
 
 def _expect_dict(value: Any, context: str, errors: list[str]) -> dict[str, Any] | None:
@@ -2442,46 +2371,52 @@ def _parse_xmind_root_notes(
 
 def _parse_xmind_case_labels(
     labels: Any, context: str, errors: list[str]
-) -> tuple[str, str, str, list[str]]:
-    empty = ("", "", "", [])
+) -> tuple[str, str, str, str, list[str]]:
+    empty = ("", "", "", "", [])
     label_list = _expect_list(labels, f"{context}的 labels ", errors)
     if label_list is None:
         return empty
-    if len(label_list) != 4:
+    if len(label_list) != 5:
         errors.append(
-            f"{context}的 labels 长度必须为 4，实际为 {len(label_list)}。"
+            f"{context}的 labels 长度必须为 5，实际为 {len(label_list)}。"
         )
         return empty
     if any(not isinstance(item, str) for item in label_list):
         errors.append(f"{context}的 labels 必须全部为字符串。")
         return empty
 
-    case_type, priority = label_list[0], label_list[1]
-    design_method = label_list[2]
-    trace_label = label_list[3]
+    case_type, polarity, priority, design_method, trace_label = label_list
     if case_type not in ALLOWED_CASE_TYPES:
         errors.append(
             f"{context}的 labels 第 1 项必须为 {'、'.join(ALLOWED_CASE_TYPES)} 之一。"
         )
+    if polarity not in ALLOWED_POLARITIES:
+        errors.append(
+            f"{context}的 labels 第 2 项必须为 {' / '.join(ALLOWED_POLARITIES)}。"
+        )
     if priority not in ALLOWED_PRIORITIES:
         errors.append(
-            f"{context}的 labels 第 2 项必须为 {'、'.join(ALLOWED_PRIORITIES)} 之一。"
+            f"{context}的 labels 第 3 项必须为 {'、'.join(ALLOWED_PRIORITIES)} 之一。"
         )
     if design_method not in ALLOWED_DESIGN_METHODS:
         errors.append(
-            f"{context}的 labels 第 3 项必须为 {'、'.join(ALLOWED_DESIGN_METHODS)} 之一。"
+            f"{context}的 labels 第 4 项必须为 {'、'.join(ALLOWED_DESIGN_METHODS)} 之一。"
         )
     match = XMIND_TRACE_LABEL_PATTERN.match(trace_label)
     if not match:
         errors.append(f"{context}的 labels 末项必须为“追溯: ...”。")
-        return case_type, priority, design_method, []
+        return case_type, polarity, priority, design_method, []
     refs, ref_errors = parse_trace_id_list(match.group(1))
     errors.extend(f"{context}：{error}" for error in ref_errors)
-    return case_type, priority, design_method, refs
+    return case_type, polarity, priority, design_method, refs
 
 
 def _parse_xmind_case_fields(
-    children: list[dict[str, Any]], context: str, errors: list[str]
+    children: list[dict[str, Any]],
+    context: str,
+    errors: list[str],
+    *,
+    strict_list_format: bool = True,
 ) -> dict[str, list[str]]:
     fields: dict[str, list[str]] = {}
     order: list[str] = []
@@ -2521,7 +2456,13 @@ def _parse_xmind_case_fields(
             errors.append(f"{field_context}至少需要 1 条内容。")
             fields[label] = []
             continue
-        if len(items) == 1:
+        if not strict_list_format:
+            cleaned: list[str] = []
+            for raw in items:
+                stripped_item = re.sub(r"^(?:\d+\.|[-*+])\s+", "", raw).strip()
+                cleaned.append(stripped_item or raw)
+            items = cleaned
+        elif len(items) == 1:
             if re.match(r"^\d+\.\s", items[0]) or items[0].startswith("- "):
                 errors.append(f"{field_context}仅 1 项时不得带编号前缀。")
         else:
@@ -2551,25 +2492,32 @@ def _parse_xmind_case_fields(
 
 
 def _parse_xmind_case_topic(
-    topic: dict[str, Any], context: str, errors: list[str]
+    topic: dict[str, Any],
+    context: str,
+    errors: list[str],
+    *,
+    allow_unassigned_ids: bool = False,
+    strict_list_format: bool = True,
 ) -> dict[str, Any] | None:
     title = topic.get("title")
     if not isinstance(title, str) or not title.strip():
         errors.append(f"{context}的用例标题必须为非空字符串。")
         return None
-    match = XMIND_CASE_TITLE_PATTERN.match(title.strip())
-    if not match:
-        errors.append(
-            f"{context}的用例标题必须为“[用例ID] 正向/反向-标题”格式，"
-            f"实际为“{title.strip()}”。"
-        )
-        return None
-    case_id, polarity, case_title = match.group(1).strip(), match.group(2), match.group(3)
-    case_type, priority, design_method, refs = _parse_xmind_case_labels(
+    case_id, case_title = _split_case_id_and_title(
+        title,
+        context,
+        allow_unassigned_ids,
+        errors,
+        format_hint="{ID} {标题}",
+    )
+    case_type, polarity, priority, design_method, refs = _parse_xmind_case_labels(
         topic.get("labels"), context, errors
     )
     fields = _parse_xmind_case_fields(
-        _topic_attached_children(topic, context, errors), context, errors
+        _topic_attached_children(topic, context, errors),
+        context,
+        errors,
+        strict_list_format=strict_list_format,
     )
     return {
         "id": case_id,
@@ -2613,19 +2561,23 @@ def _parse_count_label(
     pattern: re.Pattern[str],
     context: str,
     errors: list[str],
+    *,
+    strict: bool = True,
 ) -> int | None:
-    label_list = _expect_list(labels, f"{context}的 labels ", errors)
-    if label_list is None:
+    if not isinstance(labels, list):
+        if strict:
+            errors.append(f"{context}的 labels 必须为数组。")
         return None
     matches = [
         match.group(1)
-        for item in label_list
+        for item in labels
         if isinstance(item, str)
         for match in (pattern.match(item.strip()),)
         if match
     ]
     if len(matches) != 1:
-        errors.append(f"{context}的 labels 必须恰好包含 1 条数量标签。")
+        if strict:
+            errors.append(f"{context}的 labels 必须恰好包含 1 条数量标签。")
         return None
     return int(matches[0])
 
@@ -2634,11 +2586,13 @@ def _parse_xmind_cases_sheet(
     sheet: dict[str, Any],
     errors: list[str],
     strict_count: bool = True,
-) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    *,
+    allow_unassigned_ids: bool = False,
+) -> tuple[dict[str, Any], list[dict[str, Any]], list[str] | None]:
     sheet_title = str(sheet.get("title") or "").strip()
     root_topic = _expect_dict(sheet.get("rootTopic"), "主画布的 rootTopic ", errors)
     if root_topic is None:
-        return normalize_meta({}), []
+        return normalize_meta({}), [], None
 
     if root_topic.get("structureClass") != XMIND_STRUCTURE_RIGHT:
         errors.append(
@@ -2672,9 +2626,14 @@ def _parse_xmind_cases_sheet(
         }
     )
 
-    declared_count = _parse_count_label(
-        root_topic.get("labels"), XMIND_COUNT_LABEL_PATTERN, "主画布根主题", errors
-    )
+    raw_root_labels = root_topic.get("labels")
+    root_labels: list[str] | None = None
+    if isinstance(raw_root_labels, list) and all(
+        isinstance(item, str) for item in raw_root_labels
+    ):
+        root_labels = [item.strip() for item in raw_root_labels]
+    elif strict_count:
+        errors.append("主画布根主题的 labels 必须全部为字符串数组。")
 
     cases: list[dict[str, Any]] = []
     modules = _topic_attached_children(root_topic, "主画布根主题", errors)
@@ -2707,13 +2666,17 @@ def _parse_xmind_cases_sheet(
             first_case = min(index for index, kind in enumerate(kinds) if kind == "case")
             if first_case < last_group:
                 errors.append(
-                    f"模块“{module}”下的无分组用例必须排在具名子模块之后。"
+                    f"模块“{module}”下的无子模块用例必须排在具名子模块之后。"
                 )
 
         for node, kind in zip(level2, kinds):
             if kind == "case":
                 case = _parse_xmind_case_topic(
-                    node, f"模块“{module}”下的用例", errors
+                    node,
+                    f"模块“{module}”下的用例",
+                    errors,
+                    allow_unassigned_ids=allow_unassigned_ids,
+                    strict_list_format=strict_count,
                 )
                 if case is not None:
                     case["module"] = module
@@ -2722,7 +2685,7 @@ def _parse_xmind_cases_sheet(
             elif kind == "malformed":
                 errors.append(
                     f"模块“{module}”下的节点缺少 labels，"
-                    "无法区分无分组用例与子模块。"
+                    "无法区分无子模块用例与子模块。"
                 )
             else:
                 group_title = node.get("title")
@@ -2743,27 +2706,31 @@ def _parse_xmind_cases_sheet(
                     case_labels = case_topic.get("labels")
                     if not (isinstance(case_labels, list) and case_labels):
                         errors.append(
-                            f"子模块“{group}”下只能包含用例节点，禁止嵌套分组。"
+                            f"子模块“{group}”下只能包含用例节点，禁止嵌套子模块。"
                         )
                         continue
                     case = _parse_xmind_case_topic(
-                        case_topic, f"子模块“{group}”下的用例", errors
+                        case_topic,
+                        f"子模块“{group}”下的用例",
+                        errors,
+                        allow_unassigned_ids=allow_unassigned_ids,
+                        strict_list_format=strict_count,
                     )
                     if case is not None:
                         case["module"] = module
                         case["group"] = group
                         cases.append(case)
 
-    if strict_count and declared_count is not None and declared_count != len(cases):
-        errors.append(
-            f"主画布根主题的用例数量标签为 {declared_count}，"
-            f"与实际用例条数 {len(cases)} 不一致。"
-        )
-    return meta, cases
+    return meta, cases, root_labels
 
 
 def _parse_xmind_traceability_sheet(
-    sheet: dict[str, Any], status: str, errors: list[str]
+    sheet: dict[str, Any],
+    status: str,
+    errors: list[str],
+    warnings: list[str] | None = None,
+    *,
+    strict_count: bool = True,
 ) -> list[dict[str, Any]]:
     entries: list[dict[str, Any]] = []
     expected_title = "需求追溯表" if status == "已覆盖" else "待确认项清单"
@@ -2798,7 +2765,11 @@ def _parse_xmind_traceability_sheet(
         errors.append(f"“{sheet_title}”画布根主题标题必须为“{expected_title}”。")
 
     declared_count = _parse_count_label(
-        root_topic.get("labels"), count_pattern, f"“{sheet_title}”画布根主题", errors
+        root_topic.get("labels"),
+        count_pattern,
+        f"“{sheet_title}”画布根主题",
+        errors,
+        strict=strict_count,
     )
 
     entry_topics = _topic_attached_children(
@@ -2854,11 +2825,17 @@ def _parse_xmind_traceability_sheet(
         entry["status"] = status
         entries.append(entry)
 
-    if declared_count is not None and declared_count != len(entry_topics):
-        errors.append(
-            f"“{sheet_title}”画布根主题的数量标签为 {declared_count}，"
-            f"与实际记录条数 {len(entry_topics)} 不一致。"
-        )
+    if strict_count:
+        if declared_count is not None and declared_count != len(entry_topics):
+            errors.append(
+                f"“{sheet_title}”画布根主题的数量标签为 {declared_count}，"
+                f"与实际记录条数 {len(entry_topics)} 不一致。"
+            )
+    elif declared_count is None or declared_count != len(entry_topics):
+        if warnings is not None:
+            warnings.append(
+                f"“{sheet_title}”画布根主题数量标签与当前记录条数不一致，将在同步写回时自动刷新。"
+            )
     return entries
 
 
@@ -2866,6 +2843,8 @@ def _parse_xmind_from_content(
     content_sheets: list[Any],
     sheet_name: str = "测试用例",
     strict_count: bool = True,
+    *,
+    allow_unassigned_ids: bool = False,
 ) -> tuple[dict[str, Any], list[str], list[str], list[str]]:
     """Parse decoded ``content.json`` sheets into IR without re-reading the ZIP."""
     errors: list[str] = []
@@ -2887,13 +2866,17 @@ def _parse_xmind_from_content(
     main_sheet = next(
         (sheet for sheet in sheets if _text(sheet.get("title")) == sheet_name), None
     )
+    root_labels: list[str] | None = None
     if main_sheet is None:
         errors.append(f"缺少名为“{sheet_name}”的主画布。")
         meta = normalize_meta({})
         cases: list[dict[str, Any]] = []
     else:
-        meta, cases = _parse_xmind_cases_sheet(
-            main_sheet, errors, strict_count=strict_count
+        meta, cases, root_labels = _parse_xmind_cases_sheet(
+            main_sheet,
+            errors,
+            strict_count=strict_count,
+            allow_unassigned_ids=allow_unassigned_ids,
         )
 
     traceability: list[dict[str, Any]] = []
@@ -2904,15 +2887,34 @@ def _parse_xmind_from_content(
         errors.append("缺少“需求追溯”画布。")
     else:
         traceability.extend(
-            _parse_xmind_traceability_sheet(covered_sheet, "已覆盖", errors)
+            _parse_xmind_traceability_sheet(
+                covered_sheet, "已覆盖", errors, warnings, strict_count=strict_count
+            )
         )
     pending_sheet = next(
         (sheet for sheet in sheets if _text(sheet.get("title")) == "待确认项"), None
     )
     if pending_sheet is not None:
         traceability.extend(
-            _parse_xmind_traceability_sheet(pending_sheet, "待确认", errors)
+            _parse_xmind_traceability_sheet(
+                pending_sheet, "待确认", errors, warnings, strict_count=strict_count
+            )
         )
+
+    if main_sheet is not None and root_labels is not None:
+        pending_count = sum(
+            1 for entry in traceability if entry.get("status") == "待确认"
+        )
+        expected_root_labels = format_xmind_root_labels(cases, pending_count)
+        if root_labels != expected_root_labels:
+            if strict_count:
+                errors.append(
+                    f"主画布根主题统计标签不匹配，期望 {expected_root_labels}，实际 {root_labels}。"
+                )
+            else:
+                warnings.append(
+                    "主画布根主题统计标签与当前用例/待确认数不一致，将在同步写回时自动刷新。"
+                )
 
     ir = {
         "schema_version": SCHEMA_VERSION,
@@ -2929,6 +2931,8 @@ def _parse_xmind_with_sheets(
     xmind_path: str | Path,
     sheet_name: str = "测试用例",
     strict_count: bool = True,
+    *,
+    allow_unassigned_ids: bool = False,
 ) -> tuple[dict[str, Any], list[str], list[str], list[str]]:
     entries, errors = read_xmind_archive_safe(xmind_path)
     if errors:
@@ -2943,7 +2947,10 @@ def _parse_xmind_with_sheets(
     except RecursionError:
         return {}, ["content.json 嵌套层级过深，无法解析。"], [], []
     return _parse_xmind_from_content(
-        content_sheets, sheet_name=sheet_name, strict_count=strict_count
+        content_sheets,
+        sheet_name=sheet_name,
+        strict_count=strict_count,
+        allow_unassigned_ids=allow_unassigned_ids,
     )
 
 
@@ -2951,10 +2958,15 @@ def parse_xmind_to_ir(
     xmind_path: str | Path,
     sheet_name: str = "测试用例",
     strict_count: bool = True,
+    *,
+    allow_unassigned_ids: bool = False,
 ) -> tuple[dict[str, Any], list[str], list[str]]:
     """Parse one ``.xmind`` archive back into the merged IR."""
     ir, errors, warnings, _sheet_titles = _parse_xmind_with_sheets(
-        xmind_path, sheet_name=sheet_name, strict_count=strict_count
+        xmind_path,
+        sheet_name=sheet_name,
+        strict_count=strict_count,
+        allow_unassigned_ids=allow_unassigned_ids,
     )
     return ir, errors, warnings
 
@@ -3100,39 +3112,13 @@ def _metadata_update_warnings(
 
 def _backfill_from_supplements(
     base: dict[str, Any],
-    primary: str,
     supplements: list[tuple[str, dict[str, Any]]],
 ) -> None:
-    """Backfill only the fields each primary source is allowed to receive.
-
-    A supplement never overwrites a value the primary already has, so a field
-    the primary explicitly deleted stays deleted.
-    """
+    """Backfill empty metadata fields from supplements without overwriting primary."""
     meta = base["meta"]
-    if primary == "markdown":
-        for case in base["cases"]:
-            counterparts = _supplement_cases(case, supplements)
-            _fill_case_field(case, "design_method", counterparts)
-        for field, _label in META_NOTE_CONFLICT_FIELDS:
-            _fill_meta_field(meta, field, [ir for _name, ir in supplements])
-        return
-
-    if primary == "xmind":
-        for case in base["cases"]:
-            counterparts = _supplement_cases(case, supplements)
-            _fill_case_field(case, "design_method", counterparts)
-        excel_sources = [ir for name, ir in supplements if name == "Excel"]
-        for field in ("title", "requirement_name", "release_date", "coverage", "notes"):
-            _fill_meta_field(meta, field, excel_sources)
-        return
-
-    # primary == "excel"
-    for case in base["cases"]:
-        counterparts = _supplement_cases(case, supplements)
-        for field in ("group", "polarity", *CASE_LIST_FIELDS):
-            _fill_case_field(case, field, counterparts)
-    for field in ("title", "requirement_name", "release_date"):
-        _fill_meta_field(meta, field, [ir for _name, ir in supplements])
+    supplement_irs = [ir for _name, ir in supplements]
+    for field in ("title", "requirement_name", "release_date", "coverage", "notes"):
+        _fill_meta_field(meta, field, supplement_irs)
 
 
 def merge_artifacts_to_ir(
@@ -3154,13 +3140,22 @@ def merge_artifacts_to_ir(
     if primary not in ("markdown", "excel", "xmind"):
         return {}, ["primary 只能为 markdown、excel 或 xmind。"], []
 
+    path_map = {"markdown": md_path, "xmind": xmind_path, "excel": excel_path}
+    effective_primary = (
+        primary
+        if path_map.get(primary)
+        else next(name for name in ("markdown", "xmind", "excel") if path_map[name])
+    )
+
     md_ir: dict[str, Any] | None = None
     excel_ir: dict[str, Any] | None = None
     xmind_ir: dict[str, Any] | None = None
     if md_path:
         md_ir, md_errors, md_warnings = parse_markdown_to_ir(
             md_path,
-            allow_unassigned_ids=allow_unassigned_ids,
+            allow_unassigned_ids=(
+                allow_unassigned_ids if effective_primary == "markdown" else False
+            ),
             strict_count=strict_count,
         )
         errors.extend(md_errors)
@@ -3169,6 +3164,9 @@ def merge_artifacts_to_ir(
         excel_ir, excel_errors, excel_warnings = parse_excel_to_ir(
             excel_path,
             sheet_name=sheet_name or DEFAULT_SHEET_NAME,
+            allow_unassigned_ids=(
+                allow_unassigned_ids if effective_primary == "excel" else False
+            ),
         )
         errors.extend(excel_errors)
         warnings.extend(excel_warnings)
@@ -3177,6 +3175,9 @@ def merge_artifacts_to_ir(
             xmind_path,
             sheet_name=sheet_name or DEFAULT_SHEET_NAME,
             strict_count=strict_count,
+            allow_unassigned_ids=(
+                allow_unassigned_ids if effective_primary == "xmind" else False
+            ),
         )
         errors.extend(xmind_errors)
         warnings.extend(xmind_warnings)
@@ -3199,30 +3200,21 @@ def merge_artifacts_to_ir(
     if errors:
         return {}, errors, warnings
 
-    sources = [("Markdown", md_ir), ("Excel", excel_ir), ("XMind", xmind_ir)]
+    sources = [("Markdown", md_ir), ("XMind", xmind_ir), ("Excel", excel_ir)]
     sources = [(name, ir) for name, ir in sources if ir is not None]
     by_name = {"markdown": md_ir, "excel": excel_ir, "xmind": xmind_ir}
-    base = by_name.get(primary) or md_ir or xmind_ir or excel_ir
-    if base is None:
-        return {}, ["无法确定合并输入源。"], warnings
+    base = by_name[effective_primary]
+    assert base is not None
     base_name = next(name for name, ir in sources if ir is base)
-    effective_primary = base_name.lower()
     supplements = [(name, ir) for name, ir in sources if ir is not base]
 
     if require_consistency:
         for index, (left_name, left) in enumerate(sources):
             for right_name, right in sources[index + 1:]:
-                has_md = "Markdown" in (left_name, right_name)
-                errors.extend(describe_ir_differences(
-                    left, right, left_name, right_name,
-                    include_tree_fields="Excel" not in (left_name, right_name),
-                    include_design_method=True,
-                    skip_empty_markdown_design_method=has_md,
-                ))
-                errors.extend(describe_meta_notes_differences(
-                    left, right, left_name, right_name,
-                    skip_empty_markdown=has_md,
-                ))
+                errors.extend(describe_ir_differences(left, right, left_name, right_name))
+                errors.extend(
+                    describe_meta_notes_differences(left, right, left_name, right_name)
+                )
         if errors:
             return {}, errors, warnings
     elif not allow_metadata_update:
@@ -3236,36 +3228,12 @@ def merge_artifacts_to_ir(
     else:
         warnings.extend(_metadata_update_warnings(base_name, base, supplements))
 
-    _backfill_from_supplements(base, effective_primary, supplements)
+    _backfill_from_supplements(base, supplements)
     _resolve_sheet_name(
         base,
         supplements,
         sheet_name if sheet_name and sheet_name != DEFAULT_SHEET_NAME else None,
     )
-
-    # 单源解析时的通用提示在合并后可能已不成立，按合并结果重算。
-    stale = (
-        "部分或全部用例缺少设计方法（design_method），导出或同步 Excel/XMind 前需补充。",
-        "Excel 不包含正向/反向信息，请在导出的 IR 中补充 polarity。",
-    )
-    warnings[:] = [warning for warning in warnings if warning not in stale]
-    missing_design = [
-        case["id"] or "无 ID 用例" for case in base["cases"] if not case["design_method"]
-    ]
-    if missing_design:
-        warnings.append(
-            "以下用例缺少 design_method，需补充后才能生成 Excel/XMind: "
-            + "、".join(missing_design)
-        )
-    if effective_primary == "excel":
-        missing_polarity = [
-            case["id"] or "无 ID 用例" for case in base["cases"] if not case["polarity"]
-        ]
-        if missing_polarity:
-            warnings.append(
-                "以下用例缺少 polarity（Excel 不承载该字段），需补充后才能渲染 Markdown: "
-                + "、".join(missing_polarity)
-            )
 
     return base, errors, warnings
 
@@ -3305,18 +3273,16 @@ def _case_detail_lines(
     case_id: str,
     design_method: str,
     design_method_hint: str,
-    group_hint: str = "（无）",
-    polarity_hint: str = "（空）",
 ) -> list[str]:
     lines = [f"--- {case_id} ---"]
-    lines.append(f"标题：{case.get('title', '')}")
+    lines.append(f"用例标题：{case.get('title', '')}")
     lines.append(
         f"模块：{_text(case.get('module')) or '（空）'}；"
-        f"分组：{_text(case.get('group')) or group_hint or '（无）'}；"
-        f"极性：{_text(case.get('polarity')) or polarity_hint or '（空）'}"
+        f"子模块：{_text(case.get('group')) or '（无）'}；"
+        f"用例性质：{_text(case.get('polarity')) or '（空）'}"
     )
     lines.append(
-        f"类型：{case.get('type', '')}；设计方法：{design_method or design_method_hint}"
+        f"用例类型：{case.get('type', '')}；设计方法：{design_method or design_method_hint}"
     )
     lines.append(f"优先级：{case.get('priority', '')}")
     raw_refs = case.get("traceability_refs")
@@ -3325,7 +3291,7 @@ def _case_detail_lines(
         if isinstance(raw_refs, (list, tuple))
         else []
     )
-    lines.append("追溯引用：" + ("、".join(refs) or "（无）"))
+    lines.append("追溯 ID：" + ("、".join(refs) or "（无）"))
     for label, key in (
         ("前置操作", "pre_operations"),
         ("测试数据", "test_data"),
@@ -3455,7 +3421,7 @@ def _inspect_summary(
         )
     )
     lines.append(
-        "按类型："
+        "按用例类型："
         + ("、".join(f"{name or '（未标注）'}({count})" for name, count in types.items()) or "（无）")
     )
     if draft:
@@ -3496,16 +3462,6 @@ def _inspect_summary(
                     wanted,
                     case.get("design_method") or "",
                     hint,
-                    group_hint=(
-                        "Excel 不含分组（以 Markdown/IR 为准）"
-                        if source == "Excel"
-                        else "（无）"
-                    ),
-                    polarity_hint=(
-                        "Excel 不含极性（以 Markdown/IR 为准）"
-                        if source == "Excel"
-                        else "（空）"
-                    ),
                 )
             )
 
@@ -3528,9 +3484,8 @@ def _merged_sources(
     list_catalog: bool = False,
     xmind_sheetnames: list[str] | None = None,
 ) -> list[str]:
-    """Merge sources by priority: Markdown > Excel > XMind > Baseline IR."""
-    priority = {"Markdown": 0, "Excel": 1, "XMind": 2, "Baseline IR": 3}
-    sources = sorted(artifacts, key=lambda item: priority.get(item[0], 99))
+    """Merge sources by priority: Markdown > XMind > Excel > Baseline IR."""
+    sources = sorted(artifacts, key=lambda item: _inspect_sort_key(item[0]))
     lines = ["=== 合并摘要（" + " + ".join(name for name, _ in sources) + "） ==="]
     if sheetnames:
         lines.append("工作表：" + "、".join(sheetnames))
@@ -3571,7 +3526,7 @@ def _merged_sources(
     )
     types = Counter(case.get("type", "") for case in cases)
     lines.append(
-        "按类型："
+        "按用例类型："
         + ("、".join(f"{name or '（未标注）'}({count})" for name, count in types.items()) or "（无）")
     )
 
@@ -3686,45 +3641,12 @@ def _merged_sources(
             if case is None:
                 lines.append(f"未找到用例: {wanted}")
                 continue
-            resolved_group = _text(case.get("group"))
-            resolved_polarity = _text(case.get("polarity"))
-            found_in_non_excel_source = False
-            for _name, ir in sources:
-                match = next(
-                    (
-                        candidate
-                        for candidate in ir.get("cases") or []
-                        if isinstance(candidate, dict) and _text(candidate.get("id")) == wanted
-                    ),
-                    None,
-                )
-                if match is None:
-                    continue
-                if _name != "Excel":
-                    found_in_non_excel_source = True
-                resolved_group = resolved_group or _text(match.get("group"))
-                resolved_polarity = resolved_polarity or _text(match.get("polarity"))
-            excel_only = primary_name == "Excel" and not found_in_non_excel_source
             lines.extend(
                 _case_detail_lines(
-                    {
-                        **case,
-                        "group": resolved_group,
-                        "polarity": resolved_polarity,
-                    },
+                    case,
                     wanted,
                     design_methods.get(wanted, ""),
                     "（空）",
-                    group_hint=(
-                        "Excel 不含分组（其他源无此用例）"
-                        if excel_only and not resolved_group
-                        else "（无）"
-                    ),
-                    polarity_hint=(
-                        "Excel 不含极性（其他源无此用例）"
-                        if excel_only and not resolved_polarity
-                        else "（空）"
-                    ),
                 )
             )
 
@@ -3746,12 +3668,13 @@ def _merged_sources(
 
 
 INSPECT_CASE_FIELDS = (
-    ("title", "标题"),
+    ("title", "用例标题"),
     ("module", "模块"),
-    ("group", "分组"),
-    ("design_method", "设计方法"),
-    ("type", "类型"),
+    ("group", "子模块"),
+    ("type", "用例类型"),
+    ("polarity", "用例性质"),
     ("priority", "优先级"),
+    ("design_method", "设计方法"),
     ("pre_operations", "前置操作"),
     ("test_data", "测试数据"),
     ("steps", "测试步骤"),
@@ -3763,7 +3686,7 @@ MAX_RECOMMENDED_STEPS = 7
 
 
 def _inspect_sort_key(name: str) -> int:
-    return {"Markdown": 0, "Excel": 1, "XMind": 2, "Baseline IR": 3}.get(name, 99)
+    return {"Markdown": 0, "XMind": 1, "Excel": 2, "Baseline IR": 3}.get(name, 99)
 
 
 def _case_field_texts(case: dict[str, Any], field: str) -> list[str]:
@@ -3863,8 +3786,8 @@ def _health_lines(cases: list[dict[str, Any]], prefix: str = "") -> list[str]:
         group = _text(case.get("group"))
         if group and group == module:
             add(
-                f"模块“{module}”下存在同名分组“{group}”，"
-                "无子分组时必须留空 group。"
+                f"模块“{module}”下存在同名子模块“{group}”，"
+                "无子模块时必须留空 group。"
             )
         for field, label in INSPECT_CASE_FIELDS:
             texts = _case_field_texts(case, field)
@@ -4182,11 +4105,6 @@ def main(argv: list[str] | None = None) -> int:
     check = subparsers.add_parser("check", help="校验 IR 文件")
     check.add_argument("--baseline", required=True, help="待校验的合并 IR JSON 文件路径")
     check.add_argument(
-        "--require-excel-fields",
-        action="store_true",
-        help="强制要求全部用例包含合法的 design_method（用于 Excel/XMind 校验）",
-    )
-    check.add_argument(
         "--draft",
         action="store_true",
         help="起草态只读预检结算（仅证明可渲染，不替代默认终态校验）",
@@ -4230,7 +4148,7 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     inspect = subparsers.add_parser(
-        "inspect", help="只读打印产物摘要（Markdown / XMind / Baseline IR，可选 Excel）"
+        "inspect", help="只读打印产物摘要（Markdown / Excel / XMind / Baseline IR）"
     )
     inspect.add_argument("--markdown", help="Markdown 用例文件路径")
     inspect.add_argument("--excel", help="Excel (.xlsx) 用例文件路径")
@@ -4241,8 +4159,8 @@ def main(argv: list[str] | None = None) -> int:
         default="测试用例",
         help="Excel/XMind 主工作表或主画布名称（默认“测试用例”）",
     )
-    inspect.add_argument("--ids", help="逗号分隔的用例 ID，打印明细")
-    inspect.add_argument("--trace-ids", help="逗号分隔的追溯 ID，打印条目明细")
+    inspect.add_argument("--ids", help="逗号或顿号分隔的用例 ID，打印明细")
+    inspect.add_argument("--trace-ids", help="逗号或顿号分隔的追溯 ID，打印条目明细")
     inspect.add_argument(
         "--list",
         action="store_true",
@@ -4251,7 +4169,7 @@ def main(argv: list[str] | None = None) -> int:
     inspect.add_argument(
         "--merged",
         action="store_true",
-        help="多源合并为单一摘要（Markdown > Excel > XMind > Baseline IR）",
+        help="多源合并为单一摘要（Markdown > XMind > Excel > Baseline IR）",
     )
     inspect.add_argument(
         "--search",
@@ -4274,8 +4192,10 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         if args.command == "inspect":
-            ids = [value.strip() for value in (args.ids or "").split(",")]
-            trace_ids = [value.strip() for value in (args.trace_ids or "").split(",")]
+            ids = [value.strip() for value in re.split(r"[,，、]", args.ids or "")]
+            trace_ids = [
+                value.strip() for value in re.split(r"[,，、]", args.trace_ids or "")
+            ]
             lines, errors = inspect_artifacts(
                 markdown_path=args.markdown,
                 excel_path=args.excel,
@@ -4312,7 +4232,6 @@ def main(argv: list[str] | None = None) -> int:
                     raw,
                     assign_ids=args.assign_ids,
                     id_prefix=args.id_prefix,
-                    require_design_method=args.require_excel_fields,
                 )
                 if errors:
                     print("\n".join(errors), file=sys.stderr)
@@ -4337,14 +4256,11 @@ def main(argv: list[str] | None = None) -> int:
                     ]
                     if simulated:
                         print(
-                            f"模拟补号 {len(simulated)} 条：{', '.join(simulated)}"
+                            f"模拟补号 {len(simulated)} 条：{'、'.join(simulated)}"
                             "（只读预检，未写回 IR）。"
                         )
                 return 0
-            errors = validate_baseline(
-                raw,
-                require_design_method=args.require_excel_fields,
-            )
+            errors = validate_baseline(raw)
             if errors:
                 print("\n".join(errors), file=sys.stderr)
                 return 1
