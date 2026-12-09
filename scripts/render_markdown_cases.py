@@ -17,9 +17,11 @@ from case_baseline import (
     prepare_render_ir,
 )
 from validation_utils import (
+    commit_files_atomic,
     configure_utf8_stdio,
     escape_md_table_cell,
     normalize_list_items,
+    sibling_temp_path,
     write_text_atomic,
 )
 from validate_markdown_lists import validate as validate_markdown
@@ -80,11 +82,9 @@ def _render_case_card(
         str(case.get("priority") or "").strip(),
         str(case.get("type") or "").strip(),
         str(case.get("polarity") or "").strip(),
+        str(case.get("design_method") or "").strip(),
+        f"追溯: {'、'.join(refs)}",
     ]
-    design_method = str(case.get("design_method") or "").strip()
-    if design_method:
-        attrs.append(design_method)
-    attrs.append(f"追溯: {', '.join(refs)}")
     lines.extend(["> " + " · ".join(part for part in attrs if part), ""])
 
     for label, key, required in FIELDS:
@@ -163,7 +163,7 @@ def render_markdown(ir: dict[str, Any]) -> str:
             entry["source"],
             entry["location"],
             entry["rule"],
-            ", ".join(entry.get("case_ids", [])),
+            "、".join(entry.get("case_ids", [])),
         ]
         for entry in covered
     ]
@@ -189,7 +189,7 @@ def main(argv: list[str] | None = None) -> int:
         print(str(exc), file=sys.stderr)
         return 1
 
-    ir, errors, warnings = prepare_render_ir(raw, require_design_method=False)
+    ir, errors, warnings = prepare_render_ir(raw)
     if errors:
         print("\n".join(errors), file=sys.stderr)
         return 1
@@ -211,12 +211,26 @@ def main(argv: list[str] | None = None) -> int:
         print("\n".join(md_errors), file=sys.stderr)
         return 1
 
+    temp: Path | None = None
+    committed = False
     try:
         output.parent.mkdir(parents=True, exist_ok=True)
-        write_text_atomic(output, rendered)
+        temp = sibling_temp_path(output)
+        write_text_atomic(temp, rendered)
+        commit_errors = commit_files_atomic([(output, temp)])
+        if commit_errors:
+            print("\n".join(commit_errors), file=sys.stderr)
+            return 1
+        committed = True
     except (OSError, RuntimeError) as exc:
         print(str(exc), file=sys.stderr)
         return 1
+    finally:
+        if temp is not None and not committed:
+            try:
+                temp.unlink(missing_ok=True)
+            except OSError:
+                pass
     print(f"成功生成 Markdown 测试用例: {output}")
     return 0
 

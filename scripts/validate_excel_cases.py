@@ -13,6 +13,7 @@ from case_baseline import (
     INFO_LABELS,
     TITLE_PATTERN,
     V2_HEADERS,
+    compute_case_stats,
     describe_ir_differences,
     describe_meta_notes_differences,
     load_baseline_raw,
@@ -25,12 +26,22 @@ from validation_utils import (
     configure_utf8_stdio,
     is_valid_date_or_placeholder,
     validate_excel_multiline_format,
+    validate_excel_zip_safe,
 )
 
-REQUIRED_INFO_LABELS = ("需求名称", "上线日期", "用例数量")
+REQUIRED_INFO_LABELS = (
+    "需求名称",
+    "上线日期",
+    "用例数量",
+    "模块数量",
+    "优先级分布",
+    "用例性质分布",
+    "待确认项数",
+)
+INTEGER_INFO_LABELS = ("用例数量", "模块数量", "待确认项数")
 COUNT_PATTERN = re.compile(r"[0-9]+")
 DEFAULT_SHEET_NAME = "测试用例"
-LIST_FIELD_COLUMNS = tuple(range(7, 12))
+LIST_FIELD_COLUMNS = tuple(range(10, 15))
 REQUIREMENTS_FILE = Path(__file__).resolve().parents[1] / "requirements.txt"
 
 
@@ -95,7 +106,11 @@ def _sheet_layout_errors(
                 return
 
 
-def validate_info_sheet(workbook: Any, expected_count: int) -> list[str]:
+def validate_info_sheet(
+    workbook: Any,
+    expected_count: int,
+    expected_stats: dict[str, Any] | None = None,
+) -> list[str]:
     if "生成说明" not in workbook.sheetnames:
         return ["工作簿中缺少名为“生成说明”的工作表。"]
 
@@ -123,18 +138,19 @@ def validate_info_sheet(workbook: Any, expected_count: int) -> list[str]:
             values[label] = _cell_text(value_cell.value)
             if "[待确认]" in values[label]:
                 errors.append(f"生成说明字段“{label}”不得包含 [待确认] 标记。")
-            if label == "用例数量" and value_cell.data_type != "s":
+            if value_cell.data_type != "s" and (
+                values[label] or label in INTEGER_INFO_LABELS
+            ):
                 errors.append(
-                    "生成说明字段“用例数量”必须为纯文本非负整数字符串"
-                    "（单元格类型须为文本），"
-                    f"实际单元格类型为 {value_cell.data_type}。"
+                    f"生成说明字段“{label}”必须为纯文本"
+                    f"（单元格类型须为文本），实际单元格类型为 {value_cell.data_type}。"
                 )
 
     if all(len(label_rows[label]) == 1 for label in INFO_LABELS):
         actual_rows = [label_rows[label][0] for label in INFO_LABELS]
-        if actual_rows != [2, 3, 4, 5, 6]:
+        if actual_rows != list(range(2, 2 + len(INFO_LABELS))):
             errors.append(
-                "生成说明第 2–6 行必须依次为 需求名称、上线日期、用例数量、覆盖范围、补充说明。"
+                "生成说明第 2–10 行必须依次为 " + "、".join(INFO_LABELS) + "。"
             )
 
     for label in REQUIRED_INFO_LABELS:
@@ -145,15 +161,32 @@ def validate_info_sheet(workbook: Any, expected_count: int) -> list[str]:
     if release_date and not is_valid_date_or_placeholder(release_date):
         errors.append("生成说明字段“上线日期”必须为有效 YYYY-MM-DD 或 未指定日期。")
 
+    for int_label in INTEGER_INFO_LABELS:
+        raw_num = values.get(int_label)
+        if raw_num is not None and raw_num != "" and not COUNT_PATTERN.fullmatch(raw_num):
+            errors.append(f"生成说明字段“{int_label}”必须为非负整数，实际为“{raw_num}”。")
+
     count_text = values.get("用例数量")
-    if count_text:
-        if not COUNT_PATTERN.fullmatch(count_text):
-            errors.append(f"生成说明字段“用例数量”必须为整数，实际为“{count_text}”。")
-        elif int(count_text) != expected_count:
-            errors.append(
-                f"生成说明字段“用例数量”为 {count_text}，"
-                f"与实际用例行数 {expected_count} 不一致。"
-            )
+    if count_text and COUNT_PATTERN.fullmatch(count_text) and int(count_text) != expected_count:
+        errors.append(
+            f"生成说明字段“用例数量”为 {count_text}，"
+            f"与实际用例行数 {expected_count} 不一致。"
+        )
+
+    if expected_stats is not None:
+        stat_checks = (
+            ("模块数量", str(expected_stats["module_count"])),
+            ("优先级分布", expected_stats["priority_summary"]),
+            ("用例性质分布", expected_stats["polarity_summary"]),
+            ("待确认项数", str(expected_stats["pending_count"])),
+        )
+        for stat_label, expected_val in stat_checks:
+            actual_val = values.get(stat_label)
+            if actual_val is not None and actual_val != expected_val:
+                errors.append(
+                    f"生成说明字段“{stat_label}”为“{actual_val}”，"
+                    f"与实际统计“{expected_val}”不一致。"
+                )
 
     for row in range(1, (info.max_row or 0) + 1):
         for column in (1, 2):
@@ -166,7 +199,7 @@ def validate_info_sheet(workbook: Any, expected_count: int) -> list[str]:
             continue
         if label not in INFO_LABELS:
             errors.append(
-                f"生成说明第 {row} 行存在未知字段或多余内容，第 2–6 行只允许固定 5 个说明字段。"
+                f"生成说明第 {row} 行存在未知字段或多余内容，第 2–10 行只允许固定 {len(INFO_LABELS)} 个说明字段。"
             )
     for row in range(1, (info.max_row or 0) + 1):
         for column in range(3, (info.max_column or 0) + 1):
@@ -215,7 +248,7 @@ def _title_errors(workbook: Any, sheet: Any) -> list[str]:
 
 
 def _validate_case_list_cells(ws: Any, errors: list[str]) -> None:
-    """Check G–K list cells: single item unnumbered, several items numbered."""
+    """Check J–N list cells: single item unnumbered, several items numbered."""
     for row in range(3, (ws.max_row or 0) + 1):
         if not _row_has_content(ws, row, len(V2_HEADERS)):
             continue
@@ -230,23 +263,25 @@ def _validate_case_list_cells(ws: Any, errors: list[str]) -> None:
                 )
 
 
-def validate_excel_file(
+def validate_excel_file_with_details(
     file_path: Path,
     sheet_name: str | None = None,
     baseline: dict[str, Any] | None = None,
-) -> list[str]:
-    """Validate one workbook, optionally comparing it with a merged IR baseline."""
+) -> tuple[list[str], list[str], int]:
+    """Validate one workbook and return ``(errors, warnings, case_count)``."""
     errors: list[str] = []
     if not file_path.is_file():
-        return [f"文件不存在: {file_path}"]
+        return [f"文件不存在: {file_path}"], [], 0
+
+    zip_errors = validate_excel_zip_safe(file_path)
+    if zip_errors:
+        return zip_errors, [], 0
 
     prepared_baseline: dict[str, Any] | None = None
     if baseline is not None:
-        prepared_baseline, baseline_errors = prepare_baseline_for_comparison(
-            baseline, require_design_method=True
-        )
+        prepared_baseline, baseline_errors = prepare_baseline_for_comparison(baseline)
         if baseline_errors:
-            return list(dict.fromkeys(baseline_errors))
+            return list(dict.fromkeys(baseline_errors)), [], 0
 
     if sheet_name is None:
         sheet_name = (
@@ -257,7 +292,7 @@ def validate_excel_file(
 
     sheet_name_errors = validate_sheet_name(sheet_name, label="主工作表名")
     if sheet_name_errors:
-        return sheet_name_errors
+        return sheet_name_errors, [], 0
 
     try:
         from openpyxl import load_workbook
@@ -265,25 +300,36 @@ def validate_excel_file(
         return [
             "缺少 openpyxl 依赖，无法读取和校验 .xlsx 文件，请执行: "
             f'pip install -r "{REQUIREMENTS_FILE}"'
-        ]
+        ], [], 0
+
+    ir, parse_errors, warnings = parse_excel_to_ir(file_path, sheet_name=sheet_name)
+    expected_stats: dict[str, Any] | None = None
+    if ir:
+        pending_count = sum(
+            1
+            for entry in ir.get("traceability") or []
+            if entry.get("status") == "待确认"
+        )
+        expected_stats = compute_case_stats(ir.get("cases") or [], pending_count)
 
     try:
         workbook = load_workbook(filename=str(file_path), data_only=False)
     except Exception as exc:
-        return [f"无法读取 Excel 文件: {exc}"]
+        return [f"无法读取 Excel 文件: {exc}"], list(dict.fromkeys(warnings)), 0
 
+    case_count = 0
     try:
         if sheet_name not in workbook.sheetnames:
             return [
                 f"工作簿中缺少名为“{sheet_name}”的工作表，当前包含: {workbook.sheetnames}"
-            ]
+            ], list(dict.fromkeys(warnings)), 0
 
         sheet = workbook[sheet_name]
         if not _cell_text(sheet["A1"].value):
             errors.append("主工作表 A1 标题不能为空。")
         else:
             errors.extend(_title_errors(workbook, sheet))
-        _sheet_layout_errors(sheet, len(V2_HEADERS), "A1:K1", errors, "主工作表")
+        _sheet_layout_errors(sheet, len(V2_HEADERS), "A1:N1", errors, "主工作表")
 
         has_pending_sheet = "待确认项" in workbook.sheetnames
         expected_sheets = {sheet_name, "生成说明", "需求追溯", "待确认项"}
@@ -310,21 +356,16 @@ def validate_excel_file(
             if _last_data_row(pending_sheet, 6) < 3:
                 errors.append("“待确认项”工作表至少需要 1 行有效数据，禁止空壳工作表。")
 
-        errors.extend(validate_info_sheet(workbook, _count_case_rows(sheet)))
+        case_count = _count_case_rows(sheet)
+        errors.extend(validate_info_sheet(workbook, case_count, expected_stats=expected_stats))
         _validate_case_list_cells(sheet, errors)
     finally:
         workbook.close()
 
-    ir, parse_errors, _warnings = parse_excel_to_ir(file_path, sheet_name=sheet_name)
     errors.extend(parse_errors)
     if ir:
-        errors.extend(
-            validate_baseline(
-                ir,
-                require_design_method=True,
-                require_tree_fields=False,
-            )
-        )
+        case_count = len(ir.get("cases") or [])
+        errors.extend(validate_baseline(ir))
         if prepared_baseline is not None:
             errors.extend(
                 describe_ir_differences(
@@ -332,9 +373,6 @@ def validate_excel_file(
                     ir,
                     "基线 IR",
                     "Excel",
-                    include_tree_fields=False,
-                    include_design_method=True,
-                    compare_case_order=True,
                 )
             )
             errors.extend(
@@ -342,7 +380,18 @@ def validate_excel_file(
                     prepared_baseline, ir, "基线 IR", "Excel"
                 )
             )
-    return list(dict.fromkeys(errors))
+    return list(dict.fromkeys(errors)), list(dict.fromkeys(warnings)), case_count
+
+
+def validate_excel_file(
+    file_path: Path,
+    sheet_name: str | None = None,
+    baseline: dict[str, Any] | None = None,
+) -> list[str]:
+    """Validate one workbook, optionally comparing it with a merged IR baseline."""
+    return validate_excel_file_with_details(
+        file_path, sheet_name=sheet_name, baseline=baseline
+    )[0]
 
 
 def _count_case_rows(ws: Any) -> int:
@@ -383,16 +432,18 @@ def main(argv: list[str] | None = None) -> int:
             print("IR 根节点必须是对象。", file=sys.stderr)
             return 1
 
-    errors = validate_excel_file(
+    errors, warnings, case_count = validate_excel_file_with_details(
         target, sheet_name=args.sheet_name, baseline=baseline
     )
+    for warning in warnings:
+        print(f"提示：{warning}", file=sys.stderr)
     if errors:
         print(f"Excel 校验失败: 发现 {len(errors)} 处错误:", file=sys.stderr)
         for index, error in enumerate(errors, start=1):
             print(f"{index}. {error}", file=sys.stderr)
         return 1
 
-    print(f"Excel 校验通过: {target}")
+    print(f"Excel 校验通过: {target}（{case_count} 条用例）")
     return 0
 
 

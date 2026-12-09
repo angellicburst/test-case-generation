@@ -57,10 +57,7 @@ def validate_bundle(
             raw_baseline = load_baseline_raw(baseline_path)
         except ValueError as exc:
             return [str(exc)]
-        baseline, baseline_errors = prepare_baseline_for_comparison(
-            raw_baseline,
-            require_design_method=excel_path is not None or xmind_path is not None,
-        )
+        baseline, baseline_errors = prepare_baseline_for_comparison(raw_baseline)
         if baseline_errors:
             return baseline_errors
 
@@ -84,7 +81,7 @@ def validate_bundle(
             xmind_ir, xmind_errors, _ = parse_xmind_to_ir(xmind_path, sheet_name=sheet_name)
             errors.extend(xmind_errors)
             if xmind_ir and not xmind_errors:
-                errors.extend(validate_baseline(xmind_ir, require_design_method=True, require_tree_fields=True))
+                errors.extend(validate_baseline(xmind_ir))
         else:
             xmind_ir, xmind_errors = validate_xmind_file_with_ir(xmind_path, sheet_name=sheet_name)
             errors.extend(xmind_errors)
@@ -95,74 +92,37 @@ def validate_bundle(
         if coverage_only:
             errors.extend(markdown_errors)
             if markdown_ir and not markdown_errors:
-                errors.extend(
-                    validate_baseline(
-                        markdown_ir,
-                        require_design_method=False,
-                        require_tree_fields=True,
-                    )
-                )
+                errors.extend(validate_baseline(markdown_ir))
     if excel_path is not None:
         excel_ir, excel_errors, _ = parse_excel_to_ir(excel_path, sheet_name=sheet_name)
         if coverage_only:
             errors.extend(excel_errors)
             if excel_ir and not excel_errors:
-                errors.extend(
-                    validate_baseline(
-                        excel_ir,
-                        require_design_method=True,
-                        require_tree_fields=False,
-                    )
-                )
+                errors.extend(validate_baseline(excel_ir))
 
     if baseline is not None:
         if markdown_ir and not (coverage_only and markdown_errors):
             errors.extend(
-                describe_ir_differences(
-                    baseline,
-                    markdown_ir,
-                    "基线 IR",
-                    "Markdown",
-                    include_design_method=True,
-                    skip_empty_markdown_design_method=True,
-                    compare_case_order=False,
-                )
+                describe_ir_differences(baseline, markdown_ir, "基线 IR", "Markdown")
             )
             errors.extend(
                 describe_meta_notes_differences(
-                    baseline,
-                    markdown_ir,
-                    "基线 IR",
-                    "Markdown",
-                    skip_empty_markdown=True,
+                    baseline, markdown_ir, "基线 IR", "Markdown"
                 )
             )
         if excel_ir and not (coverage_only and excel_errors):
             errors.extend(
-                describe_ir_differences(
-                    baseline,
-                    excel_ir,
-                    "基线 IR",
-                    "Excel",
-                    include_tree_fields=False,
-                )
+                describe_ir_differences(baseline, excel_ir, "基线 IR", "Excel")
             )
             errors.extend(
-                describe_meta_notes_differences(
-                    baseline, excel_ir, "基线 IR", "Excel"
-                )
+                describe_meta_notes_differences(baseline, excel_ir, "基线 IR", "Excel")
             )
         if xmind_ir and not (coverage_only and xmind_errors):
             errors.extend(
-                describe_ir_differences(
-                    baseline, xmind_ir, "基线 IR", "XMind",
-                    include_tree_fields=True, include_design_method=True,
-                )
+                describe_ir_differences(baseline, xmind_ir, "基线 IR", "XMind")
             )
             errors.extend(
-                describe_meta_notes_differences(
-                    baseline, xmind_ir, "基线 IR", "XMind"
-                )
+                describe_meta_notes_differences(baseline, xmind_ir, "基线 IR", "XMind")
             )
 
     if (
@@ -171,49 +131,29 @@ def validate_bundle(
         and not (coverage_only and (markdown_errors or excel_errors))
     ):
         errors.extend(
-            describe_ir_differences(
-                markdown_ir,
-                excel_ir,
-                "Markdown",
-                "Excel",
-                include_tree_fields=False,
-                include_design_method=True,
-                skip_empty_markdown_design_method=True,
-            )
+            describe_ir_differences(markdown_ir, excel_ir, "Markdown", "Excel")
         )
         errors.extend(
             describe_meta_notes_differences(
-                markdown_ir,
-                excel_ir,
-                "Markdown",
-                "Excel",
-                skip_empty_markdown=True,
+                markdown_ir, excel_ir, "Markdown", "Excel"
             )
         )
 
     if markdown_ir and xmind_ir and not (
         coverage_only and (markdown_errors or xmind_errors)
     ):
-        errors.extend(describe_ir_differences(
-            markdown_ir, xmind_ir, "Markdown", "XMind",
-            include_tree_fields=True,
-            include_design_method=True,
-            skip_empty_markdown_design_method=True,
-        ))
+        errors.extend(
+            describe_ir_differences(markdown_ir, xmind_ir, "Markdown", "XMind")
+        )
         errors.extend(
             describe_meta_notes_differences(
-                markdown_ir,
-                xmind_ir,
-                "Markdown",
-                "XMind",
-                skip_empty_markdown=True,
+                markdown_ir, xmind_ir, "Markdown", "XMind"
             )
         )
     if excel_ir and xmind_ir and not (coverage_only and (excel_errors or xmind_errors)):
-        errors.extend(describe_ir_differences(
-            excel_ir, xmind_ir, "Excel", "XMind",
-            include_tree_fields=False, include_design_method=True,
-        ))
+        errors.extend(
+            describe_ir_differences(excel_ir, xmind_ir, "Excel", "XMind")
+        )
         errors.extend(
             describe_meta_notes_differences(excel_ir, xmind_ir, "Excel", "XMind")
         )

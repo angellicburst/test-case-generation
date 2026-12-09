@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate a test case workbook in .xlsx format from the merged IR."""
+"""Render the merged IR into a self-contained .xlsx test-case workbook."""
 
 from __future__ import annotations
 
@@ -11,8 +11,12 @@ from pathlib import Path
 from typing import Any
 
 from case_baseline import (
+    COVERED_HEADERS,
+    INFO_LABELS,
+    PENDING_HEADERS,
+    V2_HEADERS,
     canonical_tree_order,
-    format_excel_case_title,
+    compute_case_stats,
     load_baseline_raw,
     normalize_baseline,
     prepare_render_ir,
@@ -33,25 +37,9 @@ from validation_utils import (
 
 REQUIREMENTS_FILE = Path(__file__).resolve().parents[1] / "requirements.txt"
 
-V2_HEADERS = (
-    "追溯 ID",
-    "用例 ID",
-    "用例标题",
-    "用例类型",
-    "设计方法",
-    "优先级",
-    "前置操作",
-    "测试数据",
-    "测试步骤",
-    "预期结果",
-    "后置操作",
-)
-V2_COLUMN_WIDTHS = [22, 18, 42, 12, 18, 10, 32, 26, 44, 44, 32]
-TRACE_HEADERS = ("追溯 ID", "来源", "定位", "规则", "关联用例 ID")
+V2_COLUMN_WIDTHS = [22, 18, 18, 18, 38, 12, 10, 10, 16, 32, 26, 44, 44, 32]
 TRACE_COLUMN_WIDTHS = [20, 28, 28, 64, 28]
-PENDING_HEADERS = ("追溯 ID", "来源", "定位", "未明确项", "当前测试假设", "确认问题")
 PENDING_COLUMN_WIDTHS = [20, 26, 26, 32, 32, 36]
-INFO_LABELS = ("需求名称", "上线日期", "用例数量", "覆盖范围", "补充说明")
 
 
 def as_excel_text(value: Any) -> str:
@@ -66,7 +54,9 @@ def normalize_multiline(value: Any) -> str:
     return str(value)
 
 
-def build_info_sheet(workbook: Any, meta: dict[str, Any]) -> None:
+def build_info_sheet(
+    workbook: Any, meta: dict[str, Any], stats: dict[str, Any]
+) -> None:
     from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 
     sheet = workbook.create_sheet("生成说明")
@@ -76,16 +66,18 @@ def build_info_sheet(workbook: Any, meta: dict[str, Any]) -> None:
     sheet["A1"].alignment = Alignment(horizontal="center", vertical="center")
     sheet.row_dimensions[1].height = 26
 
-    rows = [
-        ("需求名称", meta.get("requirement_name", "")),
-        ("上线日期", meta.get("release_date", "")),
-        ("用例数量", str(meta.get("case_count", ""))),
-        ("覆盖范围", normalize_multiline(meta.get("coverage", ""))),
-        (
-            "补充说明",
-            normalize_multiline(meta.get("notes", "")),
-        ),
-    ]
+    row_map = {
+        "需求名称": meta.get("requirement_name", ""),
+        "上线日期": meta.get("release_date", ""),
+        "用例数量": str(stats["case_count"]),
+        "模块数量": str(stats["module_count"]),
+        "优先级分布": stats["priority_summary"],
+        "用例性质分布": stats["polarity_summary"],
+        "待确认项数": str(stats["pending_count"]),
+        "覆盖范围": normalize_multiline(meta.get("coverage", "")),
+        "补充说明": normalize_multiline(meta.get("notes", "")),
+    }
+    rows = [(label, row_map[label]) for label in INFO_LABELS]
 
     thin = Side(style="thin", color="B7C3D0")
     border = Border(left=thin, right=thin, top=thin, bottom=thin)
@@ -154,7 +146,7 @@ def build_case_sheet_v2(
 
     ws["A1"] = as_excel_text(title)
     ws["A1"].data_type = "s"
-    ws.merge_cells("A1:K1")
+    ws.merge_cells("A1:N1")
     ws["A1"].font = Font(name="Microsoft YaHei", bold=True, size=16)
     ws["A1"].alignment = Alignment(horizontal="center", vertical="center")
     ws.row_dimensions[1].height = 30
@@ -179,12 +171,15 @@ def build_case_sheet_v2(
             case["traceability_refs"], key=lambda ref: trace_order.get(ref, default_order)
         )
         values = [
-            ", ".join(refs),
+            "、".join(refs),
             case["id"],
-            format_excel_case_title(case["module"], case["title"]),
+            case["module"],
+            case.get("group", ""),
+            case["title"],
             case["type"],
-            case["design_method"],
+            case["polarity"],
             case["priority"],
+            case["design_method"],
             format_excel_multiline(case["pre_operations"]),
             format_excel_multiline(case["test_data"]),
             format_excel_multiline(case["steps"]),
@@ -196,7 +191,7 @@ def build_case_sheet_v2(
             cell.font = Font(name="Microsoft YaHei", size=10)
             cell.data_type = "s"
             cell.border = border
-            horizontal = "center" if column in (4, 5, 6) else "left"
+            horizontal = "center" if column in (6, 7, 8, 9) else "left"
             cell.alignment = Alignment(horizontal=horizontal, vertical="top", wrap_text=True)
         ws.row_dimensions[row_index].height = estimate_text_row_height(
             values, V2_COLUMN_WIDTHS
@@ -206,7 +201,7 @@ def build_case_sheet_v2(
         ws.column_dimensions[chr(64 + index)].width = width
 
     ws.freeze_panes = "A3"
-    ws.auto_filter.ref = f"A2:K{max(len(ordered_cases) + 2, 2)}"
+    ws.auto_filter.ref = f"A2:N{max(len(ordered_cases) + 2, 2)}"
 
 
 def build_traceability_sheet(workbook: Any, entries: list[dict[str, Any]]) -> None:
@@ -222,7 +217,7 @@ def build_traceability_sheet(workbook: Any, entries: list[dict[str, Any]]) -> No
     thin = Side(style="thin", color="B7C3D0")
     border = Border(left=thin, right=thin, top=thin, bottom=thin)
     header_fill = PatternFill(fill_type="solid", fgColor="D9EAF7")
-    for index, header in enumerate(TRACE_HEADERS, start=1):
+    for index, header in enumerate(COVERED_HEADERS, start=1):
         cell = sheet.cell(row=2, column=index, value=header)
         cell.font = Font(name="Microsoft YaHei", bold=True, size=11)
         cell.fill = header_fill
@@ -236,7 +231,7 @@ def build_traceability_sheet(workbook: Any, entries: list[dict[str, Any]]) -> No
             entry["source"],
             entry["location"],
             entry["rule"],
-            ", ".join(entry.get("case_ids", [])),
+            "、".join(entry.get("case_ids", [])),
         ]
         for column, value in enumerate(values, start=1):
             cell = sheet.cell(row=row_index, column=column, value=as_excel_text(value))
@@ -301,7 +296,7 @@ def build_pending_sheet(workbook: Any, entries: list[dict[str, Any]]) -> None:
 
 
 def build_workbook_from_ir(ir: dict[str, Any], sheet_name: str | None = None) -> Any:
-    errors = validate_baseline(ir, require_design_method=True)
+    errors = validate_baseline(ir)
     if errors:
         raise ValueError("\n".join(errors))
 
@@ -323,13 +318,15 @@ def build_workbook_from_ir(ir: dict[str, Any], sheet_name: str | None = None) ->
             f'生成 xlsx 需要 openpyxl 库，请先安装: pip install -r "{REQUIREMENTS_FILE}"'
         ) from exc
 
+    pending = [entry for entry in entries if entry["status"] == "待确认"]
+    stats = compute_case_stats(cases, len(pending))
+
     workbook = Workbook()
     build_case_sheet_v2(workbook, meta["title"], cases, entries, resolved_sheet)
-    build_info_sheet(workbook, {**meta, "case_count": len(cases)})
+    build_info_sheet(workbook, meta, stats)
     build_traceability_sheet(
         workbook, [entry for entry in entries if entry["status"] != "待确认"]
     )
-    pending = [entry for entry in entries if entry["status"] == "待确认"]
     if pending:
         build_pending_sheet(workbook, pending)
     return workbook
@@ -358,9 +355,7 @@ def main(argv: list[str] | None = None) -> int:
     committed = False
     try:
         raw = load_baseline_raw(args.baseline)
-        ir, errors, warnings = prepare_render_ir(
-            raw, require_design_method=True
-        )
+        ir, errors, warnings = prepare_render_ir(raw)
         if errors:
             print("\n".join(errors), file=sys.stderr)
             return 1
