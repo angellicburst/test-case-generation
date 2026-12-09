@@ -45,7 +45,7 @@ description: >
 - 按[追溯规范](references/traceability-matrix.md)建条目；**单一临时 JSON**、脚本与材料临时提取文件放系统临时目录（`%TEMP%`/`/tmp`，勿放交付目录或工作区），结构见 `assets/example-cases-baseline.json`。`source` 四类取值为实际材料文件名、`需求原文`、`用户补充确认`、`外部规范:{规范名及版本}`；内联需求 `location` 写 `需求原文-{章节/段落/原句}`；引用外部技术规范时 `source` 必须用半角冒号并写明规范名称与版本（如 `外部规范:RFC 7231`），不得用全角冒号或省略名称/版本。
 - 用例 ID 为 `TC-{需求简写}-{3 位流水号}` 的永久主键（跳号、新增与 `--renumber` 规则见[测试规则](references/test-rules.md#用例-id-稳定策略)）；需求简写取需求名称核心词 2~8 位大写字母/数字，单需求统一前缀、不绑定模块名。
 - 规模策略：单模块、≤30 条或维护更新串行；多模块 >30 条且可并行时按模块并行设计，主代理合并去重后渲染。
-- `cases` 每条包含 `id`、`module`、`type`、`group`（可空）、`polarity`（正向/反向）、`title`、`design_method`、`priority`、`pre_operations`、`test_data`、`steps`、`expected_results`、`post_operations`、`traceability_refs`；`title` 保持纯净，不写模块前缀且不得以任意 `[...]` 开头（含 `[{模块}]`；Excel 渲染器按 `module` 自动拼接为 `[{模块}] {用例标题}`）；`design_method` 生成 Excel 或 XMind 时必填，仅 Markdown 可选；`meta.case_count` 不得手填。数组项填纯文本，不写 `- `/`1. ` 前缀；无测试数据或后置操作时写 `[]`，不写 `["无"]`。
+- `cases` 每条包含 `id`、`module`、`type`、`group`（可空）、`polarity`（正向/反向）、`title`、`design_method`、`priority`、`pre_operations`、`test_data`、`steps`、`expected_results`、`post_operations`、`traceability_refs`；`title` 保持纯净，不写模块前缀且不得以任意 `[...]` 开头（含 `[{模块}]`；Excel 渲染器按 `module` 自动拼接为 `[{模块}] {用例标题}`）；`design_method` 生成 Excel 或 XMind 时必填，仅 Markdown 时可选（卡片 Markdown 会在属性行输出已填写的 `design_method`）；`meta.case_count` 不得手填。数组项填纯文本，不写 `- `/`1. ` 前缀；无测试数据或后置操作时写 `[]`，不写 `["无"]`。
 - 起草态 IR：`schema_version` 固定 `"2.0"`；`meta` 含 `requirement_name`、`release_date`、`coverage`/`notes`、`sheet_name`（默认 `"测试用例"`），`title` 可省由脚本拼接；`traceability` 的 `已覆盖`/`待覆盖` 条目不手填 `case_ids`（由 `traceability_refs` 派生）。
 - 字段取值、枚举与渲染按目标格式的规范和模板确定，见[格式索引](#格式索引)。
 
@@ -68,7 +68,7 @@ description: >
 - 交付目录只保留最终 `.md`/`.xlsx`/`.xmind`，不保留临时 IR 或 JSON 矩阵。
 - **确认变更**：
   - IR 仍在则直接改，改后重走第 5 步；若新增占位 ID 且需保留临时 IR，先执行 `case_baseline.py assign-ids --baseline "<ir.json>" [--id-prefix ...]` 固化 ID，经用户确认覆盖后再执行 `render_cases.py --force`；仅当本轮即收敛并清理 IR 时，可经用户确认覆盖后直接执行 `render_cases.py --assign-ids --force`。随后用 `inspect --merged --ids <修改/新增 ID> --trace-ids <涉及追溯 ID>` 抽查，确认无误、待确认归零且汇报无待裁决后续变更后再 `cleanup`。有待确认/待复核分歧而留 IR 时，不得清零交付物中的 `待确认`。
-  - 无 IR 时用 `case_baseline.py export` 导出到临时目录再改再渲染；微调 Markdown 用 `sync_artifacts.py`（见[测试规则](references/test-rules.md#确认维护)）。同步时若 Markdown 主源的元数据（需求名称、上线日期）与既有 Excel/XMind 不一致，脚本默认拒绝；确认以 Markdown 为准后显式追加 `--update-meta`，脚本逐项打印 `旧值 -> 新值`（表名解析规则见[Excel 规范](references/excel-format.md#工作表与参数约定)）。
+  - 无 IR 时用 `case_baseline.py export` 导出到临时目录再改再渲染；微调 Markdown 用 `sync_artifacts.py`（见[测试规则](references/test-rules.md#确认维护)）。同步时若 Markdown 主源的元数据（需求名称、上线日期，以及卡片 Markdown 中填写的覆盖范围、补充说明）与既有 Excel/XMind 不一致，脚本默认拒绝；确认以 Markdown 为准后显式追加 `--update-meta`，脚本逐项打印 `旧值 -> 新值`（表名解析规则见[Excel 规范](references/excel-format.md#工作表与参数约定)）。
   - 首轮已对外汇报后默认保持既有 ID 稳定（新增取现有最大值 +1、删除保留跳号），未经用户明确要求不得擅自重排（见[测试规则](references/test-rules.md#用例-id-稳定策略)）；重排 ID 与用例树规则见[Markdown 规范](references/markdown-format.md#人工改稿与维护)。
 
 ## 常用命令
