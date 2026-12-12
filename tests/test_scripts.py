@@ -1618,6 +1618,21 @@ class ExcelFormatTests(unittest.TestCase):
                 any("缺少名为" in error for error in validate_excel_file(path, sheet_name="不存在"))
             )
 
+    def test_invalid_header_error_lists_expected_headers_and_fix_hint(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "cases.xlsx"
+            save_workbook_atomic(build_workbook_from_ir(valid_ir()), path)
+            workbook = load_workbook(path)
+            workbook["测试用例"].cell(row=2, column=2).value = "错误表头"
+            workbook.save(path)
+            workbook.close()
+            _, errors, _ = parse_excel_to_ir(path)
+        joined = "\n".join(errors)
+        self.assertIn("无法识别的工作表表头", joined)
+        self.assertIn(" | ".join(case_baseline.CASE_HEADERS), joined)
+        self.assertIn("references/excel-format.md", joined)
+        self.assertIn("assets/excel-test-case-template.xlsx", joined)
+
 
 class RoundTripAndSyncTests(unittest.TestCase):
     """Render, cross-validate and sync the two formats as one delivery."""
@@ -2156,6 +2171,7 @@ class RoundTripAndSyncTests(unittest.TestCase):
                     cwd=directory_path,
                     env=env,
                     text=True,
+                    encoding="utf-8",
                     capture_output=True,
                 )
 
@@ -4966,6 +4982,17 @@ class InspectSummaryTests(unittest.TestCase):
         self.assertIn("补充说明：（空）", case_baseline._inspect_summary(ir, "Excel", []))
         self.assertIn("补充说明：（空）", case_baseline._inspect_summary(ir, "Markdown", []))
 
+    def test_summary_reports_priority_and_polarity(self):
+        lines = case_baseline._inspect_summary(valid_ir_two_cases(), "Baseline IR", [])
+        self.assertIn("按优先级：P0 1 · P1 1", lines)
+        self.assertIn("按用例性质：正向 1 · 反向 1", lines)
+        empty = valid_ir()
+        empty["cases"] = []
+        empty["traceability"] = []
+        empty_lines = case_baseline._inspect_summary(empty, "Baseline IR", [])
+        self.assertIn("按优先级：（无）", empty_lines)
+        self.assertIn("按用例性质：（无）", empty_lines)
+
     def test_markdown_design_method_hint(self):
         with tempfile.TemporaryDirectory() as directory:
             directory_path = Path(directory)
@@ -5271,6 +5298,98 @@ class InspectCatalogTests(unittest.TestCase):
             len(lines),
         )
         return lines[start + 1 : end]
+
+    def test_merged_signature_counts_ignore_case_order(self):
+        first = valid_ir_two_cases()
+        second = valid_ir_two_cases()
+        second["cases"].reverse()
+        lines = case_baseline._merged_sources(
+            [("Markdown", first), ("Excel", second)], None, [], None
+        )
+        self.assertFalse(
+            any(line.startswith("警告：跨源摘要不一致") for line in lines), lines
+        )
+
+    def test_merged_signature_flags_module_type_priority_and_polarity(self):
+        for field, label in (
+            ("module", "按模块"),
+            ("type", "按用例类型"),
+            ("priority", "按优先级"),
+            ("polarity", "按用例性质"),
+        ):
+            with self.subTest(field=field):
+                base = valid_ir_two_cases()
+                other = valid_ir_two_cases()
+                other["cases"][1][field] = "差异值"
+                lines = case_baseline._merged_sources(
+                    [("Markdown", base), ("Excel", other)], None, [], None
+                )
+                self.assertTrue(
+                    any(
+                        line.startswith("警告：跨源摘要不一致（") and label in line
+                        for line in lines
+                    ),
+                    (field, lines),
+                )
+
+    def test_merged_summary_reports_priority_and_polarity(self):
+        lines = case_baseline._merged_sources(
+            [("Markdown", valid_ir_two_cases()), ("Excel", valid_ir_two_cases())],
+            None,
+            [],
+            None,
+        )
+        self.assertIn("按优先级：P0 1 · P1 1", lines)
+        self.assertIn("按用例性质：正向 1 · 反向 1", lines)
+
+    def test_inspect_list_module_cell_includes_group_when_present(self):
+        ir = valid_ir()
+        ir["cases"][0]["group"] = "示例功能"
+        with tempfile.TemporaryDirectory() as directory:
+            baseline = self._write_ir(Path(directory), ir)
+            lines, errors = inspect_artifacts(baseline_path=baseline, list_catalog=True)
+        self.assertEqual(errors, [])
+        self.assertEqual(
+            self._section(lines, "=== 用例目录 ==="),
+            ["TC-ZC-001 | 注册模块 / 示例功能 | 功能测试 | P0 | 合法手机号注册成功"],
+        )
+
+    def test_inspect_list_module_cell_omits_empty_group(self):
+        with tempfile.TemporaryDirectory() as directory:
+            baseline = self._write_ir(Path(directory), valid_ir())
+            lines, errors = inspect_artifacts(baseline_path=baseline, list_catalog=True)
+        self.assertEqual(errors, [])
+        self.assertEqual(
+            self._section(lines, "=== 用例目录 ==="),
+            ["TC-ZC-001 | 注册模块 | 功能测试 | P0 | 合法手机号注册成功"],
+        )
+        self.assertEqual(
+            case_baseline._case_module_cell({"module": "", "group": "示例功能"}),
+            "示例功能",
+        )
+        self.assertEqual(case_baseline._case_module_cell({"module": "", "group": ""}), "")
+
+    def test_placeholder_token_boundaries_and_case_normalization(self):
+        find = case_baseline._find_placeholder_token
+        for text, expected in (
+            ("[待确认] 手机号规则", "[待确认]"),
+            ("待补充超时说明", "待补充"),
+            ("[待确认] 与 TODO 并存", "[待确认]"),
+            ("TODO", "TODO"),
+            ("todo", "TODO"),
+            ("Tbd", "TBD"),
+            ("TODO:", "TODO"),
+            ("TODO1", "TODO"),
+            ("TBD2", "TBD"),
+            ("TODO_K_MENU_CODE", "TODO"),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(find(text), expected)
+                self.assertTrue(case_baseline._contains_placeholder_token(text))
+        for text in ("MASTODON", "PHOTODOC", "TODOS", "ATBD"):
+            with self.subTest(text=text):
+                self.assertIsNone(find(text))
+                self.assertFalse(case_baseline._contains_placeholder_token(text))
 
     def test_markdown_single_source_lists_full_catalog(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -5683,7 +5802,7 @@ class IdCommandGuardTests(unittest.TestCase):
             self.assertIn("不符合格式", stderr)
             self.assertEqual(hashlib.sha256(baseline.read_bytes()).hexdigest(), digest)
 
-    def test_renumber_rejects_dict_traceability_without_compat_branch(self):
+    def test_renumber_rejects_dict_traceability(self):
         self._assert_blocked(
             lambda ir: ir.__setitem__("traceability", {"TRACE-REG-001": {}}),
             "traceability 必须是数组",
@@ -9113,6 +9232,7 @@ class OfficeInputAuditTests(unittest.TestCase):
         include_extended: bool = True,
         include_notes: bool = True,
         include_media: bool = True,
+        include_embeddings: bool = False,
         extra_comment_count: int = 0,
     ) -> None:
         doc_xml = (
@@ -9179,6 +9299,43 @@ class OfficeInputAuditTests(unittest.TestCase):
                 )
             if include_media:
                 zf.writestr("word/media/image1.png", b"\x89PNG\r\n\x1a\n" + b"0" * 32)
+            if include_embeddings:
+                zf.writestr("word/embeddings/oleObject1.bin", audit_office_inputs.OLE2_MAGIC)
+
+    @staticmethod
+    def _build_long_docx(path: Path, text: str) -> None:
+        escaped = (
+            text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        )
+        doc_xml = (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+            f"<w:body><w:p><w:r><w:t>{escaped}</w:t></w:r></w:p></w:body></w:document>"
+        )
+        with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("word/document.xml", doc_xml)
+
+    @staticmethod
+    def _run_cli(argv: list[str]) -> tuple[int, str]:
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            code = audit_office_inputs.main(argv)
+        return code, stdout.getvalue() + stderr.getvalue()
+
+    @staticmethod
+    def _run_text(argv: list[str]) -> tuple[int, str, str]:
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            code = audit_office_inputs.main(argv)
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def _run_cli_error(self, argv: list[str]) -> tuple[int, str]:
+        stderr = io.StringIO()
+        with redirect_stderr(stderr), self.assertRaises(SystemExit) as context:
+            audit_office_inputs.main(argv)
+        return context.exception.code, stderr.getvalue()
 
     @staticmethod
     def _build_xlsx(path: Path) -> None:
@@ -9267,8 +9424,8 @@ class OfficeInputAuditTests(unittest.TestCase):
             data = json.loads(stdout.getvalue())[0]
             self.assertEqual(data["sheets"], ["总览表", "核心规则表"])
             by_kind = {c["kind"]: c for c in data["comments"]}
-            self.assertEqual(by_kind["legacy_comment"]["sheet"], "核心规则表")
-            self.assertEqual(by_kind["legacy_comment"]["ref"], "C5")
+            self.assertEqual(by_kind["cell_comment"]["sheet"], "核心规则表")
+            self.assertEqual(by_kind["cell_comment"]["ref"], "C5")
             self.assertEqual(by_kind["threaded_comment"]["sheet"], "核心规则表")
             self.assertEqual(by_kind["threaded_comment"]["author"], "架构师")
             self.assertTrue(by_kind["threaded_comment"]["done"])
@@ -9292,7 +9449,7 @@ class OfficeInputAuditTests(unittest.TestCase):
     def test_audit_rejects_ole2_encrypted_corrupt_and_zip_bomb(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
-            ole2 = root / "legacy.docx"
+            ole2 = root / "ole2.docx"
             ole2.write_bytes(audit_office_inputs.OLE2_MAGIC + b"\x00" * 32)
             corrupt = root / "bad.docx"
             corrupt.write_bytes(b"not-a-zip")
@@ -9316,28 +9473,311 @@ class OfficeInputAuditTests(unittest.TestCase):
                     self.assertEqual(code, 1)
                     self.assertIn(needle, stderr.getvalue())
 
+    def _audit_json(self, argv: list[str]) -> dict:
+        code, output = self._run_cli(argv)
+        self.assertEqual(code, 0, output)
+        return json.loads(output)[0]
+
+    def test_audit_body_pagination_covers_nine_thousand_chinese_chars(self):
+        body = "需求" * 4500
+        self.assertEqual(len(body), 9000)
+        with tempfile.TemporaryDirectory() as d:
+            docx = Path(d) / "long.docx"
+            self._build_long_docx(docx, body)
+            pages = []
+            offset = 0
+            while True:
+                data = self._audit_json(
+                    [
+                        str(docx),
+                        "--json",
+                        "--body",
+                        "--offset",
+                        str(offset),
+                        "--limit",
+                        "6000",
+                    ]
+                )
+                body_slice = data["body_slice"]
+                self.assertEqual(body_slice["offset"], offset)
+                self.assertEqual(body_slice["total_chars"], 9000)
+                self.assertEqual(
+                    body_slice["returned_chars"], len(body_slice["text"])
+                )
+                pages.append(body_slice["text"])
+                if body_slice["next_offset"] is None:
+                    self.assertFalse(body_slice["offset_exceeds_total"])
+                    break
+                offset = body_slice["next_offset"]
+            self.assertEqual(len(pages), 2)
+            self.assertEqual(pages[0], body[:6000])
+            self.assertEqual(pages[1], body[6000:])
+            self.assertEqual("".join(pages), body)
+
+    def test_audit_body_offset_boundaries(self):
+        body = "边界" * 50
+        with tempfile.TemporaryDirectory() as d:
+            docx = Path(d) / "boundary.docx"
+            self._build_long_docx(docx, body)
+            total = len(body)
+            at_end = self._audit_json(
+                [
+                    str(docx),
+                    "--json",
+                    "--body",
+                    "--offset",
+                    str(total),
+                    "--limit",
+                    "100",
+                ]
+            )["body_slice"]
+            self.assertEqual(at_end["text"], "")
+            self.assertEqual(at_end["returned_chars"], 0)
+            self.assertIsNone(at_end["next_offset"])
+            self.assertFalse(at_end["offset_exceeds_total"])
+            past_end = self._audit_json(
+                [
+                    str(docx),
+                    "--json",
+                    "--body",
+                    "--offset",
+                    str(total + 1),
+                    "--limit",
+                    "100",
+                ]
+            )["body_slice"]
+            self.assertEqual(past_end["text"], "")
+            self.assertEqual(past_end["returned_chars"], 0)
+            self.assertIsNone(past_end["next_offset"])
+            self.assertTrue(past_end["offset_exceeds_total"])
+
+    def test_audit_body_pagination_cursor_is_per_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            first = root / "first.docx"
+            second = root / "second.docx"
+            self._build_long_docx(first, "甲" * 9000)
+            self._build_long_docx(second, "乙" * 7000)
+            code, output = self._run_cli(
+                [str(first), str(second), "--json", "--body", "--limit", "6000"]
+            )
+            self.assertEqual(code, 0, output)
+            reports = json.loads(output)
+            self.assertEqual([r["body_slice"]["offset"] for r in reports], [0, 0])
+            self.assertEqual(
+                [r["body_slice"]["total_chars"] for r in reports], [9000, 7000]
+            )
+            self.assertEqual(
+                [r["body_slice"]["returned_chars"] for r in reports], [6000, 6000]
+            )
+            self.assertEqual(
+                [r["body_slice"]["next_offset"] for r in reports], [6000, 6000]
+            )
+
+    def test_audit_body_text_mode_paginates_without_truncation(self):
+        body = "需求" * 4500
+        with tempfile.TemporaryDirectory() as d:
+            docx = Path(d) / "long.docx"
+            self._build_long_docx(docx, body)
+            code, page1, stderr1 = self._run_text(
+                [str(docx), "--body", "--offset", "0", "--limit", "6000"]
+            )
+            self.assertEqual(code, 0, stderr1)
+            self.assertNotIn("字节被截断", page1)
+            self.assertIn("returned_chars=6000, next_offset=6000", page1)
+            self.assertIn(body[:6000], page1)
+            code, page2, stderr2 = self._run_text(
+                [str(docx), "--body", "--offset", "6000", "--limit", "6000"]
+            )
+            self.assertEqual(code, 0, stderr2)
+            self.assertNotIn("字节被截断", page2)
+            self.assertIn("returned_chars=3000, next_offset=已读完", page2)
+            self.assertIn(body[6000:], page2)
+
+    def test_audit_body_text_mode_marks_offset_past_total(self):
+        body = "边界" * 50
+        with tempfile.TemporaryDirectory() as d:
+            docx = Path(d) / "boundary.docx"
+            self._build_long_docx(docx, body)
+            code, output, stderr = self._run_text(
+                [str(docx), "--body", "--offset", "101", "--limit", "100"]
+            )
+            self.assertEqual(code, 0, stderr)
+            self.assertIn("offset 超过正文总长", output)
+            code, raw, stderr = self._run_text(
+                [str(docx), "--json", "--body", "--offset", "101", "--limit", "100"]
+            )
+            self.assertEqual(code, 0, stderr)
+            self.assertIn('"offset_exceeds_total": true', raw)
+
+    def test_audit_text_report_truncation_hint_suggests_max_output_bytes(self):
+        with tempfile.TemporaryDirectory() as d:
+            docx = Path(d) / "large.docx"
+            self._build_docx(
+                docx,
+                include_extended=False,
+                include_notes=False,
+                include_media=False,
+                extra_comment_count=60,
+            )
+            code, output, stderr = self._run_text(
+                [str(docx), "--max-output-bytes", "600"]
+            )
+            self.assertEqual(code, 0, stderr)
+            self.assertIn("字节被截断", output)
+            self.assertIn("可传 --full 或调大 --max-output-bytes 查看", output)
+            self.assertNotIn("--body --offset/--limit", output)
+
+    def test_audit_api_rejects_invalid_body_window(self):
+        with tempfile.TemporaryDirectory() as d:
+            docx = Path(d) / "case.docx"
+            self._build_docx(docx)
+            with self.assertRaises(ValueError) as negative:
+                audit_office_inputs.audit_files(
+                    [docx], include_body=True, offset=-1
+                )
+            self.assertIn("--offset", str(negative.exception))
+            with self.assertRaises(ValueError) as zero_limit:
+                audit_office_inputs.audit_files([docx], include_body=True, limit=0)
+            self.assertIn("--limit", str(zero_limit.exception))
+            xml_entries, binary_headers, errors = (
+                audit_office_inputs._read_ooxml_entries_safe(docx)
+            )
+            self.assertEqual(errors, [])
+            with self.assertRaises(ValueError):
+                audit_office_inputs._audit_docx(
+                    docx,
+                    xml_entries,
+                    binary_headers,
+                    include_body=True,
+                    offset=-1,
+                )
+            with self.assertRaises(ValueError):
+                audit_office_inputs._audit_docx(
+                    docx,
+                    xml_entries,
+                    binary_headers,
+                    include_body=True,
+                    limit=0,
+                )
+
+    def test_audit_rejects_max_output_bytes_with_body_or_json(self):
+        cases = (
+            ["--body", "--max-output-bytes", "600"],
+            ["--body", "--max-output-bytes", "600", "--full"],
+            ["--json", "--max-output-bytes", "600"],
+            ["--json", "--max-output-bytes", "600", "--full"],
+        )
+        for extra in cases:
+            with self.subTest(extra=extra):
+                code, stderr = self._run_cli_error(["dummy.docx", *extra])
+                self.assertEqual(code, 2)
+                self.assertIn("--max-output-bytes", stderr)
+
+    def test_audit_full_does_not_cancel_body_limit_window(self):
+        with tempfile.TemporaryDirectory() as d:
+            docx = Path(d) / "long.docx"
+            self._build_long_docx(docx, "全" * 9000)
+            data = self._audit_json(
+                [str(docx), "--json", "--body", "--full", "--limit", "100"]
+            )
+            body_slice = data["body_slice"]
+            self.assertEqual(body_slice["returned_chars"], 100)
+            self.assertEqual(body_slice["next_offset"], 100)
+            self.assertEqual(body_slice["total_chars"], 9000)
+
+    def test_audit_rejects_orphan_pagination_args_and_invalid_numbers(self):
+        cases = (
+            (["--offset", "0"], "--offset / --limit"),
+            (["--limit", "10"], "--offset / --limit"),
+            (["--body", "--offset", "-1"], "--offset"),
+            (["--body", "--limit", "0"], "--limit"),
+            (["--max-items", "-1"], "--max-items"),
+            (["--max-chars", "0"], "--max-chars"),
+            (["--max-output-bytes", "0"], "--max-output-bytes"),
+        )
+        for extra, needle in cases:
+            with self.subTest(extra=extra):
+                code, stderr = self._run_cli_error(["dummy.docx", *extra])
+                self.assertEqual(code, 2)
+                self.assertIn(needle, stderr)
+
+    def test_audit_notices_separate_media_and_embeddings(self):
+        with tempfile.TemporaryDirectory() as d:
+            docx = Path(d) / "mixed.docx"
+            self._build_docx(docx, include_embeddings=True)
+            data = self._audit_json([str(docx), "--json"])
+            self.assertEqual([m["name"] for m in data["media"]], ["word/media/image1.png"])
+            self.assertEqual(
+                [e["name"] for e in data["embeddings"]],
+                ["word/embeddings/oleObject1.bin"],
+            )
+            notices = data["notices"]
+            self.assertEqual(len(notices), 2)
+            self.assertTrue(any("嵌入图片/媒体" in n for n in notices))
+            self.assertTrue(any("OLE/内嵌附件" in n for n in notices))
+
+            code, text_output = self._run_cli([str(docx), "--full"])
+            self.assertEqual(code, 0)
+            self.assertIn("嵌入媒体（共 1 项，未解压）:", text_output)
+            self.assertIn("嵌入附件（共 1 项，未解压）:", text_output)
+
+    def test_xlsx_body_notice_marks_offset_and_limit_ineffective(self):
+        with tempfile.TemporaryDirectory() as d:
+            xlsx = Path(d) / "rules.xlsx"
+            self._build_xlsx(xlsx)
+            data = self._audit_json(
+                [str(xlsx), "--json", "--body", "--offset", "0", "--limit", "10"]
+            )
+            self.assertTrue(
+                any(
+                    "--body 仅适用于 .docx" in n and "对 .xlsx 无效" in n
+                    for n in data["notices"]
+                )
+            )
+
+    def test_normalize_zip_path_preserves_relative_markers(self):
+        normalize = audit_office_inputs._normalize_zip_path
+        self.assertEqual(
+            normalize("./word/media/image1.png"), "word/media/image1.png"
+        )
+        self.assertEqual(normalize(".rels"), ".rels")
+        self.assertEqual(normalize("../evil"), "../evil")
+        self.assertEqual(normalize("word\\media\\image1.png"), "word/media/image1.png")
+        resolve = audit_office_inputs._resolve_rels_target
+        self.assertEqual(
+            resolve("xl/workbook.xml", "/xl/worksheets/sheet1.xml"),
+            "xl/worksheets/sheet1.xml",
+        )
+        self.assertEqual(
+            resolve("word/document.xml", "media/image1.png"),
+            "word/media/image1.png",
+        )
+
 
 class CliHelpCompletenessTests(unittest.TestCase):
+    COMMANDS = [
+        ["scripts/render_cases.py", "--help"],
+        ["scripts/audit_office_inputs.py", "--help"],
+        ["scripts/sync_artifacts.py", "--help"],
+        ["scripts/validate_markdown_lists.py", "--help"],
+        ["scripts/validate_excel_cases.py", "--help"],
+        ["scripts/validate_xmind_cases.py", "--help"],
+        ["scripts/validate_traceability_bundle.py", "--help"],
+        ["scripts/render_excel_cases.py", "--help"],
+        ["scripts/render_markdown_cases.py", "--help"],
+        ["scripts/render_xmind_cases.py", "--help"],
+        ["scripts/case_baseline.py", "--help"],
+        ["scripts/case_baseline.py", "check", "--help"],
+        ["scripts/case_baseline.py", "export", "--help"],
+        ["scripts/case_baseline.py", "assign-ids", "--help"],
+        ["scripts/case_baseline.py", "renumber", "--help"],
+        ["scripts/case_baseline.py", "inspect", "--help"],
+        ["scripts/case_baseline.py", "cleanup", "--help"],
+    ]
+
     def test_all_script_cli_options_have_non_empty_help(self):
-        commands = [
-            ["scripts/render_cases.py", "--help"],
-            ["scripts/audit_office_inputs.py", "--help"],
-            ["scripts/sync_artifacts.py", "--help"],
-            ["scripts/validate_markdown_lists.py", "--help"],
-            ["scripts/validate_excel_cases.py", "--help"],
-            ["scripts/validate_xmind_cases.py", "--help"],
-            ["scripts/validate_traceability_bundle.py", "--help"],
-            ["scripts/render_excel_cases.py", "--help"],
-            ["scripts/render_markdown_cases.py", "--help"],
-            ["scripts/render_xmind_cases.py", "--help"],
-            ["scripts/case_baseline.py", "--help"],
-            ["scripts/case_baseline.py", "check", "--help"],
-            ["scripts/case_baseline.py", "export", "--help"],
-            ["scripts/case_baseline.py", "assign-ids", "--help"],
-            ["scripts/case_baseline.py", "renumber", "--help"],
-            ["scripts/case_baseline.py", "inspect", "--help"],
-            ["scripts/case_baseline.py", "cleanup", "--help"],
-        ]
+        commands = self.COMMANDS
         for cmd in commands:
             with self.subTest(cmd=" ".join(cmd)):
                 proc = subprocess.run(
@@ -9368,6 +9808,45 @@ class CliHelpCompletenessTests(unittest.TestCase):
                             has_inline or has_next,
                             f"{' '.join(cmd)} missing help for line: {line!r}",
                         )
+
+    def test_all_script_cli_descriptions_contain_chinese(self):
+        chinese = re.compile(r"[\u4e00-\u9fff]")
+        for cmd in self.COMMANDS:
+            with self.subTest(cmd=" ".join(cmd)):
+                proc = subprocess.run(
+                    [sys.executable, *cmd],
+                    cwd=str(ROOT),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                lines = proc.stdout.splitlines()
+                usage_index = next(
+                    index
+                    for index, line in enumerate(lines)
+                    if line.startswith("usage:")
+                )
+                index = usage_index + 1
+                # Skip the remaining (indented) usage lines up to the first blank.
+                while index < len(lines) and lines[index].strip():
+                    index += 1
+                while index < len(lines) and not lines[index].strip():
+                    index += 1
+                description: list[str] = []
+                while index < len(lines):
+                    if lines[index].strip() in (
+                        "positional arguments:",
+                        "options:",
+                    ):
+                        break
+                    description.append(lines[index])
+                    index += 1
+                text = "\n".join(description)
+                self.assertTrue(
+                    chinese.search(text),
+                    f"{' '.join(cmd)} missing Chinese description: {text!r}",
+                )
 
 
 class DocumentationIntegrityTests(unittest.TestCase):
@@ -9433,12 +9912,18 @@ class DocumentationIntegrityTests(unittest.TestCase):
             "content.xml",
             "XMind 8",
             "实施计划",
+            "新渲染",
+            "迁移期",
+            "历史兼容",
+            "兼容旧",
         )
         targets = [
             ROOT / "SKILL.md",
             ROOT / "README.md",
             *sorted((ROOT / "references").glob("*.md")),
             *sorted((ROOT / "scripts").glob("*.py")),
+            ROOT / "assets" / "example-cases-baseline.json",
+            ROOT / "assets" / "md-test-case-template.md",
         ]
         for path in targets:
             text = path.read_text(encoding="utf-8")
@@ -9448,6 +9933,11 @@ class DocumentationIntegrityTests(unittest.TestCase):
                     text,
                     f"{path.relative_to(ROOT)} still mentions forbidden term {term!r}",
                 )
+            self.assertNotIn(
+                "legacy",
+                text.casefold(),
+                f"{path.relative_to(ROOT)} still mentions forbidden term 'legacy'",
+            )
 
 
 class MarkdownCardFormatTests(unittest.TestCase):
