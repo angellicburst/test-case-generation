@@ -163,7 +163,9 @@ def validate_bundle(
 
 def main(argv: list[str] | None = None) -> int:
     configure_utf8_stdio()
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description="校验 Markdown、Excel 和/或 XMind 测试用例产物及其一致性。"
+    )
     parser.add_argument("--markdown", type=Path, help="Markdown 测试用例文件")
     parser.add_argument("--excel", type=Path, help="Excel 测试用例文件")
     parser.add_argument("--xmind", type=Path, help="XMind 测试用例文件")

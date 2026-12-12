@@ -250,14 +250,14 @@ def validate_xmind_file_with_details(
 
     entries, errors = read_xmind_archive_safe(file_path)
     if errors:
-        # AUD-21: never continue into parsing after an archive failure.
+        # Never continue into parsing after an archive failure.
         return {}, _dedupe(errors), []
 
     content_sheets, metadata, manifest = _validate_xmind_archive_structure(
         entries, errors
     )
     if content_sheets is None or metadata is None or manifest is None:
-        # AUD-21: short-circuit when any parsed structure is unavailable.
+        # Short-circuit when any parsed structure is unavailable.
         return {}, _dedupe(errors), []
 
     _validate_sheet_inventory(content_sheets, sheet_name, errors)
@@ -315,7 +315,9 @@ def validate_xmind_file(
 
 def main(argv: list[str] | None = None) -> int:
     configure_utf8_stdio()
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description="校验自包含的现代 XMind (.xmind) 测试用例归档。"
+    )
     parser.add_argument("path", nargs="?", type=Path, help="要校验的 .xmind 文件路径")
     parser.add_argument(
         "--path", dest="opt_path", type=Path, help="要校验的 .xmind 文件路径"

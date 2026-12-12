@@ -20,7 +20,7 @@
 | XMind | `测试用例-{上线日期}-{需求名称}.xmind` | 现代 `.xmind` 多画布逻辑图：测试用例、需求追溯及条件待确认项 |
 | Excel | `测试用例-{上线日期}-{需求名称}.xlsx` | 14 列固定表头主表 + `生成说明` + `需求追溯` + 条件 `待确认项` |
 
-- 未指定格式时默认输出 Markdown；输出路径按「用户指定目录/文件名 → 项目 `TCD/{上线日期}/{格式}/`（`Markdown` / `Excel` / `XMind`）→ 询问用户」确定。
+- 未指定格式时默认输出 Markdown；输出路径按「用户指定目录/文件名 → 项目 `TCD/{上线日期}/{格式}/`（`Markdown` / `Excel` / `XMind`）→ 询问用户」确定。按项目约定自动选目录时，若既有 `TCD/` 目录已统一使用特定名称或大小写（如 `Xmind`），会沿用该目录名（不改变格式枚举、扩展名与默认文件名）；大小写不统一时按默认 `XMind` 并在汇报中说明。
 - 交付目录只保留最终 `.md` / `.xlsx` / `.xmind`，不留临时 IR 或独立矩阵 JSON；抽查确认无待确认及待裁决变更后，通过 `case_baseline.py cleanup` 清理临时 IR。
 
 ## 目录结构
@@ -61,7 +61,7 @@ test-case-generation/
 
 ## 运行环境
 
-- Python 3.10+（脚本统一以 UTF-8 读写与输出）；Markdown 与 XMind 仅需标准库。
+- Python 3.10+（脚本统一以 UTF-8 读写与输出）；Markdown、XMind 与办公文档审计脚本仅需标准库。
 - 生成或校验 Excel 另需安装 `openpyxl`：`pip install -r "{本目录}/requirements.txt"`。
 
 ## 使用方式
@@ -73,7 +73,7 @@ test-case-generation/
 如需直接调用脚本（`{本目录}` 为 `SKILL.md` 所在目录，完整参数与规则见 [SKILL.md](SKILL.md#常用命令) 及各脚本 `--help`）：
 
 ```bash
-# 1. 只读审计 Word/Excel 输入材料中的批注、脚注、媒体与正文
+# 1. 只读审计 Word/Excel 输入材料（完整参数见 --help）
 python "{本目录}/scripts/audit_office_inputs.py" <文件...>
 
 # 2. 从临时 IR 一键渲染并校验（支持同传多种格式）

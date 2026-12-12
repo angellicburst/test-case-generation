@@ -12,7 +12,7 @@ from typing import Any
 from case_baseline import (
     INFO_LABELS,
     TITLE_PATTERN,
-    V2_HEADERS,
+    CASE_HEADERS,
     compute_case_stats,
     describe_ir_differences,
     describe_meta_notes_differences,
@@ -252,7 +252,7 @@ def _title_errors(workbook: Any, sheet: Any) -> list[str]:
 def _validate_case_list_cells(ws: Any, errors: list[str]) -> None:
     """Check J–N list cells: single item unnumbered, several items numbered."""
     for row in range(3, (ws.max_row or 0) + 1):
-        if not _row_has_content(ws, row, len(V2_HEADERS)):
+        if not _row_has_content(ws, row, len(CASE_HEADERS)):
             continue
         for column in LIST_FIELD_COLUMNS:
             cell = ws.cell(row=row, column=column)
@@ -261,7 +261,7 @@ def _validate_case_list_cells(ws: Any, errors: list[str]) -> None:
             for message in validate_excel_multiline_format(cell.value):
                 errors.append(
                     f"主工作表第 {row} 行第 {_column_letter(column)} 列"
-                    f"（{V2_HEADERS[column - 1]}）：{message}"
+                    f"（{CASE_HEADERS[column - 1]}）：{message}"
                     "（可使用 sync_artifacts.py --from-excel 自动规范化）"
                 )
 
@@ -332,7 +332,7 @@ def validate_excel_file_with_details(
             errors.append("主工作表 A1 标题不能为空。")
         else:
             errors.extend(_title_errors(workbook, sheet))
-        _sheet_layout_errors(sheet, len(V2_HEADERS), "A1:N1", errors, "主工作表")
+        _sheet_layout_errors(sheet, len(CASE_HEADERS), "A1:N1", errors, "主工作表")
 
         has_pending_sheet = "待确认项" in workbook.sheetnames
         expected_sheets = {sheet_name, "生成说明", "需求追溯", "待确认项"}
@@ -401,13 +401,15 @@ def _count_case_rows(ws: Any) -> int:
     return sum(
         1
         for row in range(3, (ws.max_row or 0) + 1)
-        if _row_has_content(ws, row, len(V2_HEADERS))
+        if _row_has_content(ws, row, len(CASE_HEADERS))
     )
 
 
 def main(argv: list[str] | None = None) -> int:
     configure_utf8_stdio()
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description="校验自包含 Excel (.xlsx) 测试用例工作簿。"
+    )
     parser.add_argument("path", nargs="?", type=Path, help="要校验的 .xlsx 文件路径")
     parser.add_argument("--path", dest="opt_path", type=Path, help="要校验的 .xlsx 文件路径")
     parser.add_argument(

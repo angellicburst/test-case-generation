@@ -127,7 +127,7 @@ def _build_case_topic(
 
     field_topics: list[dict[str, Any]] = []
     for label, key, required in XMIND_FIELDS:
-        # AUD-23: reuse the shared normalizer so Markdown/Excel/XMind agree.
+        # Reuse the shared normalizer so Markdown/Excel/XMind agree.
         items = normalize_list_items(case.get(key))
         if not items and not required:
             continue
