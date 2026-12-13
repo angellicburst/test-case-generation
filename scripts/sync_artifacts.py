@@ -110,7 +110,9 @@ def prepare_sync_ir(
 
 def main(argv: list[str] | None = None) -> int:
     configure_utf8_stdio()
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description="同步已编辑的 Markdown、Excel 或 XMind 产物，并以原子写入方式跨格式更新。"
+    )
     primary_group = parser.add_mutually_exclusive_group(required=True)
     primary_group.add_argument("--from-markdown", help="人工编辑后的 Markdown 主源文件")
     primary_group.add_argument("--from-excel", help="人工编辑后的 Excel (.xlsx) 主源文件")

@@ -40,7 +40,10 @@ def build_render_ir(
 
 def main(argv: list[str] | None = None) -> int:
     configure_utf8_stdio()
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description="将合并 IR 渲染为 Markdown、Excel 与 XMind，并校验渲染结果。",
+        epilog="不存在的输出父目录会自动创建。IR 结构与字段见 assets/example-cases-baseline.json 与 SKILL.md 第 4 步；格式枚举见 references/excel-format.md。",
+    )
     parser.add_argument("--baseline", required=True, help="合并 IR JSON 文件路径")
     parser.add_argument("--markdown", help="输出的 Markdown 文件路径")
     parser.add_argument("--excel", help="输出的 Excel 文件路径")

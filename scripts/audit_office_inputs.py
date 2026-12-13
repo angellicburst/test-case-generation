@@ -55,15 +55,15 @@ def _bad_entry_path(name: str) -> bool:
 
 
 def _normalize_zip_path(name: str) -> str:
-    return posixpath.normpath(name.replace("\\", "/")).lstrip("./")
+    return posixpath.normpath(name.replace("\\", "/"))
 
 
 def _resolve_rels_target(base_part: str, target: str) -> str:
     clean = target.replace("\\", "/")
     if clean.startswith("/"):
-        return clean.lstrip("/")
+        return posixpath.normpath(clean.lstrip("/"))
     base_dir = posixpath.dirname(base_part)
-    return posixpath.normpath(posixpath.join(base_dir, clean)).lstrip("./")
+    return posixpath.normpath(posixpath.join(base_dir, clean))
 
 
 def _truncate_chars(text: str, max_chars: int | None) -> tuple[str, bool]:
@@ -361,18 +361,36 @@ def _audit_docx(
         "embeddings": embeddings,
         "notices": [],
     }
-    if media or embeddings:
+    if media:
         result["notices"].append(
-            "含嵌入图片/附件，无法通过纯文本提取，须视觉或人工核查，不得静默跳过。"
+            "含嵌入图片/媒体，无法通过纯文本提取，须视觉或人工核查，不得静默跳过。"
+        )
+    if embeddings:
+        result["notices"].append(
+            "含 OLE/内嵌附件，无法通过纯文本或视觉预览读取，须向用户核实内容或索取原件，不得静默跳过。"
         )
     if include_body:
+        if offset < 0:
+            raise ValueError("--offset 不能为负数。")
+        if limit <= 0:
+            raise ValueError("--limit 必须为正整数。")
         full_body = "\n".join(body_blocks)
-        sliced = full_body[max(0, offset) : max(0, offset) + max(0, limit)]
+        total_chars = len(full_body)
+        text = full_body[offset : offset + limit]
+        returned_chars = len(text)
+        next_offset = (
+            offset + returned_chars
+            if (offset + returned_chars) < total_chars
+            else None
+        )
         result["body_slice"] = {
-            "offset": max(0, offset),
-            "limit": max(0, limit),
-            "total_chars": len(full_body),
-            "text": sliced,
+            "offset": offset,
+            "limit": limit,
+            "total_chars": total_chars,
+            "returned_chars": returned_chars,
+            "next_offset": next_offset,
+            "offset_exceeds_total": offset > total_chars,
+            "text": text,
         }
     return result
 
@@ -402,6 +420,8 @@ def _audit_xlsx(
     binary_headers: list[dict[str, Any]],
     *,
     include_body: bool = False,
+    offset_explicit: bool = False,
+    limit_explicit: bool = False,
 ) -> dict[str, Any]:
     wb_raw = xml_entries.get("xl/workbook.xml")
     if wb_raw is None:
@@ -470,7 +490,7 @@ def _audit_xlsx(
                 {
                     "sheet": sheet_name,
                     "ref": ref,
-                    "kind": "legacy_comment",
+                    "kind": "cell_comment",
                     "author": author,
                     "done": None,
                     "text": text,
@@ -519,10 +539,17 @@ def _audit_xlsx(
         "notices": [],
     }
     if include_body:
-        result["notices"].append("--body 仅适用于 .docx 文件，.xlsx 仅输出默认隐含层审计。")
-    if media or embeddings:
+        notice = "--body 仅适用于 .docx 文件，.xlsx 仅输出默认隐含层审计。"
+        if offset_explicit or limit_explicit:
+            notice += "同时传入的 --offset/--limit 对 .xlsx 无效。"
+        result["notices"].append(notice)
+    if media:
         result["notices"].append(
-            "含嵌入图片/附件，无法通过纯文本提取，须视觉或人工核查，不得静默跳过。"
+            "含嵌入图片/媒体，无法通过纯文本提取，须视觉或人工核查，不得静默跳过。"
+        )
+    if embeddings:
+        result["notices"].append(
+            "含 OLE/内嵌附件，无法通过纯文本或视觉预览读取，须向用户核实内容或索取原件，不得静默跳过。"
         )
     return result
 
@@ -611,11 +638,13 @@ def _format_text_report(
                     f"  ...（剩余 {omitted} 条批注已省略，可传 --full 或调大 --max-items 查看）"
                 )
 
-        if rep["media"] or rep["embeddings"]:
-            lines.append(
-                f"媒体/嵌入条目（共 {len(rep['media']) + len(rep['embeddings'])} 项，未解压）:"
-            )
-            for item in rep["media"] + rep["embeddings"]:
+        if rep["media"]:
+            lines.append(f"嵌入媒体（共 {len(rep['media'])} 项，未解压）:")
+            for item in rep["media"]:
+                lines.append(f"  - {item['name']} ({item['size']} bytes)")
+        if rep["embeddings"]:
+            lines.append(f"嵌入附件（共 {len(rep['embeddings'])} 项，未解压）:")
+            for item in rep["embeddings"]:
                 lines.append(f"  - {item['name']} ({item['size']} bytes)")
 
         for notice in rep.get("notices", []):
@@ -623,9 +652,25 @@ def _format_text_report(
 
         if "body_slice" in rep:
             bs = rep["body_slice"]
-            lines.append(
-                f"--- 正文切片 (offset={bs['offset']}, limit={bs['limit']}, total_chars={bs['total_chars']}) ---"
-            )
+            if bs["offset_exceeds_total"]:
+                heading = (
+                    f"--- 正文切片 (offset={bs['offset']}, limit={bs['limit']}, "
+                    f"total_chars={bs['total_chars']}, returned_chars=0, "
+                    "next_offset=已读完，offset 超过正文总长) ---"
+                )
+            elif bs["next_offset"] is None:
+                heading = (
+                    f"--- 正文切片 (offset={bs['offset']}, limit={bs['limit']}, "
+                    f"total_chars={bs['total_chars']}, returned_chars={bs['returned_chars']}, "
+                    "next_offset=已读完) ---"
+                )
+            else:
+                heading = (
+                    f"--- 正文切片 (offset={bs['offset']}, limit={bs['limit']}, "
+                    f"total_chars={bs['total_chars']}, returned_chars={bs['returned_chars']}, "
+                    f"next_offset={bs['next_offset']}) ---"
+                )
+            lines.append(heading)
             lines.append(bs["text"])
     return "\n".join(lines)
 
@@ -636,7 +681,14 @@ def audit_files(
     include_body: bool = False,
     offset: int = 0,
     limit: int = DEFAULT_BODY_LIMIT,
+    offset_explicit: bool = False,
+    limit_explicit: bool = False,
 ) -> tuple[list[dict[str, Any]], list[str]]:
+    if include_body:
+        if offset < 0:
+            raise ValueError("--offset 不能为负数。")
+        if limit <= 0:
+            raise ValueError("--limit 必须为正整数。")
     reports: list[dict[str, Any]] = []
     errors: list[str] = []
     for path in paths:
@@ -667,6 +719,8 @@ def audit_files(
                         xml_entries,
                         binary_headers,
                         include_body=include_body,
+                        offset_explicit=offset_explicit,
+                        limit_explicit=limit_explicit,
                     )
                 )
         except ValueError as exc:
@@ -685,48 +739,90 @@ def main(argv: list[str] | None = None) -> int:
         "--max-items",
         type=int,
         default=DEFAULT_MAX_ITEMS,
-        help=f"每类条目默认最大输出条数（默认 {DEFAULT_MAX_ITEMS}）",
+        help=f"每类条目默认最大输出条数（默认 {DEFAULT_MAX_ITEMS}；0 表示仅统计总数不展开明细）",
     )
     parser.add_argument(
         "--max-chars",
         type=int,
         default=DEFAULT_MAX_CHARS,
-        help=f"单条文本默认最大字符数（默认 {DEFAULT_MAX_CHARS}）",
+        help=f"单条文本最大字符数（默认 {DEFAULT_MAX_CHARS}，截断时追加“…”）",
     )
     parser.add_argument(
         "--max-output-bytes",
         type=int,
-        default=DEFAULT_MAX_OUTPUT_BYTES,
-        help=f"文本报告最大输出字节数（默认 {DEFAULT_MAX_OUTPUT_BYTES}）",
+        default=None,
+        help=(
+            f"非 --body/--json 文本报告的 UTF-8 字节上限（默认 {DEFAULT_MAX_OUTPUT_BYTES}）；"
+            "与 --body/--json 同传一律报错（含同时传 --full），仅在非 --body/--json 文本报告中生效，"
+            "--full 时忽略"
+        ),
     )
     parser.add_argument(
         "--full",
         action="store_true",
-        help="取消条数、单条字符与总输出字节截断上限",
+        help="取消 --max-items/--max-chars/--max-output-bytes 上限；不取消 --body 的 --limit 分页窗口",
     )
     parser.add_argument(
         "--body",
         action="store_true",
-        help="按需分页输出 .docx 正文与表格文本（仅适用于 .docx，零写盘）",
+        help="按需分页输出 .docx 正文与表格文本（仅适用于 .docx，纯标准库零写盘；多文件时各文件独立分页）",
     )
-    parser.add_argument("--offset", type=int, default=0, help="--body 分页起始字符偏移（默认 0）")
+    parser.add_argument(
+        "--offset",
+        type=int,
+        default=None,
+        help="--body 分页起始字符偏移（默认 0；仅可与 --body 连用）",
+    )
     parser.add_argument(
         "--limit",
         type=int,
-        default=DEFAULT_BODY_LIMIT,
-        help=f"--body 分页最大返回字符数（默认 {DEFAULT_BODY_LIMIT}）",
+        default=None,
+        help=f"--body 单页最大返回字符数（默认 {DEFAULT_BODY_LIMIT}；仅可与 --body 连用）",
     )
     args = parser.parse_args(argv)
+
+    if not args.body and (args.offset is not None or args.limit is not None):
+        parser.error("--offset / --limit 仅可与 --body 一起使用。")
+    if args.max_output_bytes is not None and args.body:
+        parser.error(
+            "--max-output-bytes 仅适用于非 --body 的文本报告；--body 模式请使用 --offset/--limit 控制单页大小。"
+        )
+    if args.max_output_bytes is not None and args.json:
+        parser.error("--max-output-bytes 仅适用于文本报告，不能与 --json 同时使用。")
+
+    if args.offset is not None and args.offset < 0:
+        parser.error("--offset 不能为负数。")
+    if args.limit is not None and args.limit <= 0:
+        parser.error("--limit 必须为正整数。")
+    if args.max_items < 0:
+        parser.error("--max-items 不能为负数。")
+    if args.max_chars <= 0:
+        parser.error("--max-chars 必须为正整数。")
+    if args.max_output_bytes is not None and args.max_output_bytes <= 0:
+        parser.error("--max-output-bytes 必须为正整数。")
+
+    offset = 0 if args.offset is None else args.offset
+    limit = DEFAULT_BODY_LIMIT if args.limit is None else args.limit
+    max_bytes = (
+        None
+        if args.full or args.body or args.json
+        else (
+            args.max_output_bytes
+            if args.max_output_bytes is not None
+            else DEFAULT_MAX_OUTPUT_BYTES
+        )
+    )
 
     reports, errors = audit_files(
         args.files,
         include_body=args.body,
-        offset=args.offset,
-        limit=args.limit,
+        offset=offset,
+        limit=limit,
+        offset_explicit=args.offset is not None,
+        limit_explicit=args.limit is not None,
     )
     max_items = None if args.full else args.max_items
     max_chars = None if args.full else args.max_chars
-    max_bytes = None if args.full else args.max_output_bytes
 
     if reports:
         if args.json:
@@ -751,7 +847,7 @@ def main(argv: list[str] | None = None) -> int:
             if remaining > 0:
                 print(truncated)
                 print(
-                    f"\n...（输出已达 {max_bytes} 字节上限，剩余 {remaining} 字节被截断，可传 --full 或使用 --body --offset/--limit 分页查看）"
+                    f"\n...（输出已达 {max_bytes} 字节上限，剩余 {remaining} 字节被截断，可传 --full 或调大 --max-output-bytes 查看）"
                 )
             else:
                 print(output)

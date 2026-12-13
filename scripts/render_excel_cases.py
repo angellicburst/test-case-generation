@@ -14,7 +14,7 @@ from case_baseline import (
     COVERED_HEADERS,
     INFO_LABELS,
     PENDING_HEADERS,
-    V2_HEADERS,
+    CASE_HEADERS,
     canonical_tree_order,
     compute_case_stats,
     load_baseline_raw,
@@ -37,7 +37,7 @@ from validation_utils import (
 
 REQUIREMENTS_FILE = Path(__file__).resolve().parents[1] / "requirements.txt"
 
-V2_COLUMN_WIDTHS = [22, 18, 18, 18, 38, 12, 10, 10, 16, 32, 26, 44, 44, 32]
+CASE_COLUMN_WIDTHS = [22, 18, 18, 18, 38, 12, 10, 10, 16, 32, 26, 44, 44, 32]
 TRACE_COLUMN_WIDTHS = [20, 28, 28, 64, 28]
 PENDING_COLUMN_WIDTHS = [20, 26, 26, 32, 32, 36]
 
@@ -132,7 +132,7 @@ def save_workbook_atomic(workbook: Any, path: Path) -> None:
         raise
 
 
-def build_case_sheet_v2(
+def build_case_sheet(
     workbook: Any,
     title: str,
     cases: list[dict[str, Any]],
@@ -155,7 +155,7 @@ def build_case_sheet_v2(
     border = Border(left=thin, right=thin, top=thin, bottom=thin)
     header_fill = PatternFill(fill_type="solid", fgColor="D9EAF7")
 
-    for index, header in enumerate(V2_HEADERS, start=1):
+    for index, header in enumerate(CASE_HEADERS, start=1):
         cell = ws.cell(row=2, column=index, value=header)
         cell.font = Font(name="Microsoft YaHei", bold=True, size=11)
         cell.fill = header_fill
@@ -194,10 +194,10 @@ def build_case_sheet_v2(
             horizontal = "center" if column in (6, 7, 8, 9) else "left"
             cell.alignment = Alignment(horizontal=horizontal, vertical="top", wrap_text=True)
         ws.row_dimensions[row_index].height = estimate_text_row_height(
-            values, V2_COLUMN_WIDTHS
+            values, CASE_COLUMN_WIDTHS
         )
 
-    for index, width in enumerate(V2_COLUMN_WIDTHS, start=1):
+    for index, width in enumerate(CASE_COLUMN_WIDTHS, start=1):
         ws.column_dimensions[chr(64 + index)].width = width
 
     ws.freeze_panes = "A3"
@@ -322,7 +322,7 @@ def build_workbook_from_ir(ir: dict[str, Any], sheet_name: str | None = None) ->
     stats = compute_case_stats(cases, len(pending))
 
     workbook = Workbook()
-    build_case_sheet_v2(workbook, meta["title"], cases, entries, resolved_sheet)
+    build_case_sheet(workbook, meta["title"], cases, entries, resolved_sheet)
     build_info_sheet(workbook, meta, stats)
     build_traceability_sheet(
         workbook, [entry for entry in entries if entry["status"] != "待确认"]
@@ -334,7 +334,9 @@ def build_workbook_from_ir(ir: dict[str, Any], sheet_name: str | None = None) ->
 
 def main(argv: list[str] | None = None) -> int:
     configure_utf8_stdio()
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description="将合并 IR 渲染为自包含的 Excel (.xlsx) 测试用例工作簿。"
+    )
     parser.add_argument("--output", required=True, help="输出 .xlsx 文件路径")
     parser.add_argument("--baseline", required=True, help="合并 IR JSON 文件路径")
     parser.add_argument("--sheet-name", default=None, help="主工作表名称")

@@ -68,7 +68,7 @@ FIELD_KEY_MAP = {
 REQUIRED_FIELDS = ("前置操作", "测试步骤", "预期结果")
 UNSUPPORTED_FIELDS = ("备注", "前置条件", "后置清理")
 
-V2_HEADERS = (
+CASE_HEADERS = (
     "追溯 ID",
     "用例 ID",
     "模块",
@@ -1187,13 +1187,18 @@ def format_xmind_root_labels(
     return labels
 
 
+def _case_module_cell(case: dict[str, Any]) -> str:
+    """Format the shared ``模块 / 子模块`` catalog cell for a case."""
+    module = _text(case.get("module"))
+    group = _text(case.get("group"))
+    return f"{module} / {group}" if module and group else (group or module)
+
+
 def build_markdown_catalog_rows(cases: list[dict[str, Any]]) -> list[list[str]]:
     """Build unescaped catalog table rows corresponding to ``cases``."""
     rows: list[list[str]] = []
     for case in cases:
-        module = _text(case.get("module"))
-        group = _text(case.get("group"))
-        module_col = f"{module} / {group}" if group else module
+        module_col = _case_module_cell(case)
         rows.append(
             [
                 _text(case.get("id")),
@@ -2041,21 +2046,21 @@ def _parse_info_sheet(workbook: Any, errors: list[str]) -> dict[str, Any]:
     }
 
 
-def _parse_v2_case_sheet(
+def _parse_case_sheet(
     ws: Any,
     errors: list[str],
     *,
     allow_unassigned_ids: bool = False,
 ) -> list[dict[str, Any]]:
-    headers = _sheet_headers(ws, 2, len(V2_HEADERS))
-    if headers != V2_HEADERS:
-        errors.append(f"主工作表第 2 行表头必须为：{' | '.join(V2_HEADERS)}。")
+    headers = _sheet_headers(ws, 2, len(CASE_HEADERS))
+    if headers != CASE_HEADERS:
+        errors.append(f"主工作表第 2 行表头必须为：{' | '.join(CASE_HEADERS)}。")
         return []
 
     cases: list[dict[str, Any]] = []
     for row in range(3, ws.max_row + 1):
         cells = [
-            ws.cell(row=row, column=column) for column in range(1, len(V2_HEADERS) + 1)
+            ws.cell(row=row, column=column) for column in range(1, len(CASE_HEADERS) + 1)
         ]
         values = [cell.value for cell in cells]
         if all(value is None or str(value).strip() == "" for value in values):
@@ -2199,7 +2204,7 @@ def _parse_excel_with_sheets(
         if sheet_name not in sheetnames:
             return {}, [f"工作簿缺少主工作表“{sheet_name}”。"], [], sheetnames
         ws = workbook[sheet_name]
-        headers = _sheet_headers(ws, 2, len(V2_HEADERS))
+        headers = _sheet_headers(ws, 2, len(CASE_HEADERS))
 
         meta = {
             "title": _cell_text(ws["A1"].value),
@@ -2208,13 +2213,15 @@ def _parse_excel_with_sheets(
         }
         meta.setdefault("title", "")
 
-        if headers == V2_HEADERS:
-            cases = _parse_v2_case_sheet(
+        if headers == CASE_HEADERS:
+            cases = _parse_case_sheet(
                 ws, errors, allow_unassigned_ids=allow_unassigned_ids
             )
         else:
             return {}, [
                 f"无法识别的工作表表头：{' | '.join(headers)}。"
+                f"主工作表第 2 行表头必须为：{' | '.join(CASE_HEADERS)}。"
+                "请按 references/excel-format.md 与 assets/excel-test-case-template.xlsx 修正表头后重试。"
             ], [], sheetnames
 
         entries: list[dict[str, Any]] = []
@@ -3334,7 +3341,7 @@ def _catalog_case_lines(
     for case in ordered:
         cells = [
             _text(case.get("id")),
-            _text(case.get("module")),
+            _case_module_cell(case),
             _text(case.get("type")),
             _text(case.get("priority")),
             _text(case.get("title")),
@@ -3424,6 +3431,9 @@ def _inspect_summary(
         "按用例类型："
         + ("、".join(f"{name or '（未标注）'}({count})" for name, count in types.items()) or "（无）")
     )
+    stats = compute_case_stats(cases)
+    lines.append(f"按优先级：{stats['priority_summary'] or '（无）'}")
+    lines.append(f"按用例性质：{stats['polarity_summary'] or '（无）'}")
     if draft:
         lines.append(
             f"已覆盖追溯：{len(covered)} 条；待覆盖（起草态）：{len(draft)} 条；"
@@ -3529,6 +3539,9 @@ def _merged_sources(
         "按用例类型："
         + ("、".join(f"{name or '（未标注）'}({count})" for name, count in types.items()) or "（无）")
     )
+    stats = compute_case_stats(cases)
+    lines.append(f"按优先级：{stats['priority_summary'] or '（无）'}")
+    lines.append(f"按用例性质：{stats['polarity_summary'] or '（无）'}")
 
     entry_source: tuple[str, list[dict[str, Any]]] | None = None
     for name, ir in sources:
@@ -3581,6 +3594,10 @@ def _merged_sources(
                 and _text(entry.get("id")) in referenced_trace_ids
             )
         )
+        def sorted_counts(field: str) -> tuple[tuple[str, int], ...]:
+            counts = Counter(_text(case.get(field)) for case in ir_cases)
+            return tuple(sorted(counts.items()))
+
         return {
             "需求名称": meta.get("requirement_name") or "",
             "上线日期": meta.get("release_date") or "",
@@ -3590,6 +3607,10 @@ def _merged_sources(
             "待确认数": len(
                 [entry for entry in ir_entries if _text(entry.get("status")) == "待确认"]
             ),
+            "按模块": sorted_counts("module"),
+            "按用例类型": sorted_counts("type"),
+            "按优先级": sorted_counts("priority"),
+            "按用例性质": sorted_counts("polarity"),
         }
 
     per_source = [signatures(name, ir) for name, ir in sources]
@@ -3682,6 +3703,9 @@ INSPECT_CASE_FIELDS = (
     ("post_operations", "后置操作"),
 )
 PLACEHOLDER_TOKENS = ("[待确认]", "待补充", "TODO", "TBD")
+PLACEHOLDER_ASCII_PATTERN = re.compile(
+    r"(?<![A-Za-z])(?:TODO|TBD)(?![A-Za-z])", re.IGNORECASE | re.ASCII
+)
 MAX_RECOMMENDED_STEPS = 7
 
 
@@ -3697,9 +3721,19 @@ def _case_field_texts(case: dict[str, Any], field: str) -> list[str]:
     return [text] if text else []
 
 
+def _find_placeholder_token(text: str) -> str | None:
+    """Return the first placeholder token found in ``text``, if any."""
+    for token in ("[待确认]", "待补充"):
+        if token in text:
+            return token
+    match = PLACEHOLDER_ASCII_PATTERN.search(text)
+    if match:
+        return match.group(0).upper()
+    return None
+
+
 def _contains_placeholder_token(text: str) -> bool:
-    upper = text.upper()
-    return any(token.upper() in upper for token in PLACEHOLDER_TOKENS)
+    return _find_placeholder_token(text) is not None
 
 
 def _merged_case_view(
@@ -3792,14 +3826,7 @@ def _health_lines(cases: list[dict[str, Any]], prefix: str = "") -> list[str]:
         for field, label in INSPECT_CASE_FIELDS:
             texts = _case_field_texts(case, field)
             for text in texts:
-                token = next(
-                    (
-                        token
-                        for token in PLACEHOLDER_TOKENS
-                        if token.upper() in text.upper()
-                    ),
-                    None,
-                )
+                token = _find_placeholder_token(text)
                 if token:
                     add(f"用例 {case_id} 的 {label} 含占位词“{token}”：{text}")
         step_count = len(_case_field_texts(case, "steps"))
@@ -4102,7 +4129,9 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="校验、导出与维护合并 IR。")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
-    check = subparsers.add_parser("check", help="校验 IR 文件")
+    check = subparsers.add_parser(
+        "check", help="校验 IR 文件", description="校验合并 IR 文件的终态或起草态结构。"
+    )
     check.add_argument("--baseline", required=True, help="待校验的合并 IR JSON 文件路径")
     check.add_argument(
         "--draft",
@@ -4116,7 +4145,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     check.add_argument("--id-prefix", help="与 --draft --assign-ids 连用的用例 ID 前缀")
 
-    export = subparsers.add_parser("export", help="从现有交付物导出 IR")
+    export = subparsers.add_parser(
+        "export",
+        help="从现有交付物导出 IR",
+        description="从现有 Markdown、Excel 或 XMind 交付物导出合并 IR。",
+    )
     export.add_argument("--markdown", help="输入的 Markdown 用例文件路径")
     export.add_argument("--excel", help="输入的 Excel (.xlsx) 用例文件路径")
     export.add_argument("--xmind", help="输入的 XMind (.xmind) 用例文件路径")
@@ -4136,11 +4169,19 @@ def main(argv: list[str] | None = None) -> int:
         help="输出 IR 文件已存在且确认覆盖时使用",
     )
 
-    assign = subparsers.add_parser("assign-ids", help="为 IR 中缺失的用例补号")
+    assign = subparsers.add_parser(
+        "assign-ids",
+        help="为 IR 中缺失的用例补号",
+        description="为 IR 中缺失的用例分配 ID 并原地写回。",
+    )
     assign.add_argument("--baseline", required=True, help="待补号并原地写回的临时 IR JSON 路径")
     assign.add_argument("--id-prefix", help="补号使用的需求简写前缀（格式 TC-{2..8位大写字母数字}）")
 
-    renumber = subparsers.add_parser("renumber", help="首轮对外汇报前或用户明确要求定稿/重排时重排全部用例 ID")
+    renumber = subparsers.add_parser(
+        "renumber",
+        help="首轮对外汇报前或用户明确要求定稿/重排时重排全部用例 ID",
+        description="按前缀重排 IR 中全部用例 ID 并原地写回。",
+    )
     renumber.add_argument("--baseline", required=True, help="待重排并原地写回的临时 IR JSON 路径")
     renumber.add_argument(
         "--id-prefix",
@@ -4148,7 +4189,9 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     inspect = subparsers.add_parser(
-        "inspect", help="只读打印产物摘要（Markdown / Excel / XMind / Baseline IR）"
+        "inspect",
+        help="只读打印产物摘要（Markdown / Excel / XMind / Baseline IR）",
+        description="只读打印 Markdown、Excel、XMind 或 Baseline IR 的摘要与目录。",
     )
     inspect.add_argument("--markdown", help="Markdown 用例文件路径")
     inspect.add_argument("--excel", help="Excel (.xlsx) 用例文件路径")
@@ -4181,7 +4224,9 @@ def main(argv: list[str] | None = None) -> int:
         help="列出占位项（占位 ID 或含 [待确认]/待补充/TODO/TBD 的字段）",
     )
 
-    cleanup = subparsers.add_parser("cleanup", help="安全清理临时 IR 文件")
+    cleanup = subparsers.add_parser(
+        "cleanup", help="安全清理临时 IR 文件", description="安全清理临时 IR 文件。"
+    )
     cleanup.add_argument("--baseline", required=True, help="待清理的临时 IR JSON 路径")
 
     args = parser.parse_args(argv)

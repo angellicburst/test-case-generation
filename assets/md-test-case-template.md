@@ -4,7 +4,7 @@
 
 **覆盖范围**：示例模块的创建主流程与必填校验
 
-**补充说明**：本文件为完整终态合并 IR 样例，可直接通过默认 `case_baseline.py check`（要求已结算终态，核验终态与导出一致性）及 `render_cases.py` 渲染；起草临时 IR 可用 `case_baseline.py check --draft` 或 `render_cases.py` 做起草态预检结算（仅证明可渲染，不替代默认 `check`）。样例保留脚本派生的 `case_ids` 仅作结构展示，起草时不要手填。`location` 中日期为当日实际确认日期，区别于 `meta.release_date` 上线日期。
+**补充说明**：本文件为完整终态合并 IR 样例，可直接通过默认 `case_baseline.py check` 与 `render_cases.py` 渲染；样例保留脚本派生的 `case_ids` 仅作结构展示，起草时不要手填。`location` 中日期为当日实际确认日期，区别于 `meta.release_date` 上线日期。
 
 ## 待确认项
 

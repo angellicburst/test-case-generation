@@ -146,7 +146,7 @@ def validate(text: str, baseline: dict[str, Any] | None = None) -> list[str]:
 
 def main(argv: list[str] | None = None) -> int:
     configure_utf8_stdio()
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description="校验自包含 Markdown 测试用例文档。")
     parser.add_argument("path", nargs="?", type=Path, help="Markdown 测试用例文件路径")
     parser.add_argument(
         "--path", dest="opt_path", type=Path, help="Markdown 测试用例文件路径"
