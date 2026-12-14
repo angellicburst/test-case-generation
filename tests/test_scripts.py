@@ -7334,6 +7334,39 @@ class XMindAuditFixTests(unittest.TestCase):
                     errors,
                 )
 
+    def test_metadata_version_fields_missing_or_invalid_are_rejected(self):
+        files = build_xmind_files(valid_ir())
+        base_metadata = json.loads(files["metadata.json"])
+        cases = (
+            ("缺少 dataStructureVersion", {k: v for k, v in base_metadata.items() if k != "dataStructureVersion"}, "dataStructureVersion"),
+            ("dataStructureVersion 版本过旧", {**base_metadata, "dataStructureVersion": "2"}, "dataStructureVersion"),
+            ("dataStructureVersion 类型非字符串", {**base_metadata, "dataStructureVersion": 3}, "dataStructureVersion"),
+            ("缺少 layoutEngineVersion", {k: v for k, v in base_metadata.items() if k != "layoutEngineVersion"}, "layoutEngineVersion"),
+            ("layoutEngineVersion 版本错误", {**base_metadata, "layoutEngineVersion": "4"}, "layoutEngineVersion"),
+            ("layoutEngineVersion 类型非字符串", {**base_metadata, "layoutEngineVersion": 5}, "layoutEngineVersion"),
+        )
+        for label, bad_metadata, expected_key in cases:
+            with self.subTest(label=label):
+                _parsed, errors = self._validate_bytes(
+                    self._pack(
+                        {
+                            **files,
+                            "metadata.json": json.dumps(
+                                bad_metadata, ensure_ascii=False
+                            ).encode("utf-8"),
+                        }
+                    )
+                )
+                self.assertTrue(
+                    any(
+                        expected_key in error
+                        and "必须为" in error
+                        and "sync_artifacts.py --from-xmind" in error
+                        for error in errors
+                    ),
+                    errors,
+                )
+
 class XMindOrchestrationAndSyncTests(unittest.TestCase):
     def test_render_cases_supports_all_seven_output_combinations(self):
         combinations = (
@@ -7560,11 +7593,16 @@ class XMindStageThreeCoverageTests(unittest.TestCase):
                 self.assertEqual(info.compress_type, zipfile.ZIP_STORED)
                 self.assertEqual(info.date_time, (1980, 1, 1, 0, 0, 0))
 
-    def test_metadata_only_creator_and_active_sheet(self):
+    def test_metadata_has_expected_versions_creator_and_active_sheet(self):
         files = build_xmind_files(valid_ir())
         metadata = json.loads(files["metadata.json"])
         content = json.loads(files["content.json"])
-        self.assertEqual(set(metadata), {"creator", "activeSheetId"})
+        self.assertEqual(
+            set(metadata),
+            {"dataStructureVersion", "layoutEngineVersion", "creator", "activeSheetId"},
+        )
+        self.assertEqual(metadata["dataStructureVersion"], "3")
+        self.assertEqual(metadata["layoutEngineVersion"], "5")
         self.assertEqual(set(metadata["creator"]), {"name", "version"})
         self.assertTrue(metadata["creator"]["name"])
         self.assertTrue(metadata["creator"]["version"])

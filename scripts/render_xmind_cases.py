@@ -20,6 +20,8 @@ from pathlib import Path
 from typing import Any
 
 from case_baseline import (
+    XMIND_DATA_STRUCTURE_VERSION,
+    XMIND_LAYOUT_ENGINE_VERSION,
     canonical_tree_order,
     format_xmind_root_labels,
     load_baseline_raw,
@@ -349,6 +351,8 @@ def build_xmind_files(
         content_sheets.append(_build_pending_sheet(pending_entries))
 
     metadata = {
+        "dataStructureVersion": XMIND_DATA_STRUCTURE_VERSION,
+        "layoutEngineVersion": XMIND_LAYOUT_ENGINE_VERSION,
         "creator": {"name": XMIND_CREATOR_NAME, "version": XMIND_CREATOR_VERSION},
         "activeSheetId": content_sheets[0]["id"],
     }

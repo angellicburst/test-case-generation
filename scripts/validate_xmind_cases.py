@@ -17,6 +17,8 @@ from typing import Any
 
 from case_baseline import (
     XMIND_ALLOWED_ENTRIES,
+    XMIND_DATA_STRUCTURE_VERSION,
+    XMIND_LAYOUT_ENGINE_VERSION,
     XMIND_MAX_TOPIC_DEPTH,
     _parse_xmind_from_content,
     _topic_attached_children,
@@ -112,12 +114,27 @@ def _validate_xmind_archive_structure(
                 errors.append("manifest.json 的 file-entries 值必须均为对象。")
 
     if metadata is not None:
-        extra_top = set(metadata) - {"creator", "activeSheetId"}
+        extra_top = set(metadata) - {
+            "dataStructureVersion",
+            "layoutEngineVersion",
+            "creator",
+            "activeSheetId",
+        }
         if extra_top:
             errors.append(
-                "metadata.json 仅允许 creator 与 activeSheetId，发现多余键: "
+                "metadata.json 仅允许 dataStructureVersion、layoutEngineVersion、"
+                "creator 与 activeSheetId，发现多余键: "
                 f"{'、'.join(sorted(extra_top))}。"
             )
+        for key, expected in (
+            ("dataStructureVersion", XMIND_DATA_STRUCTURE_VERSION),
+            ("layoutEngineVersion", XMIND_LAYOUT_ENGINE_VERSION),
+        ):
+            if metadata.get(key) != expected:
+                errors.append(
+                    f'metadata.json 的 {key} 必须为 "{expected}"。'
+                    "（可使用 sync_artifacts.py --from-xmind 或 render_cases.py 重新生成规范归档）"
+                )
         creator = metadata.get("creator")
         if not isinstance(creator, dict):
             errors.append("metadata.json 的 creator 必须为对象。")
