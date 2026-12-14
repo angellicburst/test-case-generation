@@ -2,7 +2,7 @@
 
 ## 概述与定位
 
-XMind 输出目标为 XMind 2020/ZEN+ 的现代 `.xmind` 格式，渲染与校验仅使用 Python 标准库（不依赖 `openpyxl`），由 `render_cases.py --xmind` 从单一临时 IR 确定性生成；模板参考 `assets/xmind-test-case-template.xmind`。
+XMind 输出目标为 XMind 26.02+ 的现代 `.xmind` 格式，渲染与校验仅使用 Python 标准库（不依赖 `openpyxl`），由 `render_cases.py --xmind` 从单一临时 IR 确定性生成；模板参考 `assets/xmind-test-case-template.xmind`。
 
 ## 画布与字段映射
 
