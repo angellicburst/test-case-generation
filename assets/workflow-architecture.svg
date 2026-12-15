@@ -1,0 +1,263 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1360" height="760" viewBox="0 0 1360 760" role="img" aria-labelledby="title desc">
+  <title id="title">test-case-generation 整体架构图</title>
+  <desc id="desc">展示 test-case-generation 技能的整体分层架构：需求输入与测试设计、单一临时合并 IR、确定性渲染校验引擎、多格式一致交付、对话维护/人工同步/抽查收口三大闭环，以及 SKILL.md、references、scripts 与 tests 底层支撑。</desc>
+  <defs>
+    <style>
+      .sans { font-family: "Microsoft YaHei UI", "PingFang SC", "Noto Sans SC", "Segoe UI", -apple-system, BlinkMacSystemFont, sans-serif; }
+      .mono { font-family: "Cascadia Code", "JetBrains Mono", "Consolas", "SFMono-Regular", Menlo, monospace; }
+    </style>
+
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#F8FAFC"/>
+      <stop offset="55%" stop-color="#F4F7FB"/>
+      <stop offset="100%" stop-color="#EEF2F7"/>
+    </linearGradient>
+
+    <radialGradient id="glowLeft" cx="14%" cy="10%" r="44%">
+      <stop offset="0%" stop-color="#6366F1" stop-opacity="0.09"/>
+      <stop offset="100%" stop-color="#6366F1" stop-opacity="0"/>
+    </radialGradient>
+
+    <radialGradient id="glowRight" cx="88%" cy="16%" r="40%">
+      <stop offset="0%" stop-color="#10B981" stop-opacity="0.09"/>
+      <stop offset="100%" stop-color="#10B981" stop-opacity="0"/>
+    </radialGradient>
+
+    <linearGradient id="irCoreGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#5B21B6"/>
+      <stop offset="100%" stop-color="#7C3AED"/>
+    </linearGradient>
+
+    <linearGradient id="engineCodeGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#312E81"/>
+      <stop offset="100%" stop-color="#4338CA"/>
+    </linearGradient>
+
+    <pattern id="dotGrid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1.05" fill="#CBD5E1" opacity="0.52"/>
+    </pattern>
+
+    <filter id="cardShadow" x="-8%" y="-8%" width="116%" height="122%">
+      <feDropShadow dx="0" dy="5" stdDeviation="7" flood-color="#0F172A" flood-opacity="0.06"/>
+    </filter>
+
+    <marker id="arrowSlate" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#64748B"/>
+    </marker>
+    <marker id="arrowAmber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#D97706"/>
+    </marker>
+    <marker id="arrowRose" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#E11D48"/>
+    </marker>
+    <marker id="arrowCyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#0891B2"/>
+    </marker>
+  </defs>
+
+  <!-- Canvas background -->
+  <rect x="0" y="0" width="1360" height="760" rx="20" fill="url(#bgGrad)"/>
+  <rect x="0" y="0" width="1360" height="760" rx="20" fill="url(#dotGrid)"/>
+  <rect x="0" y="0" width="1360" height="760" rx="20" fill="url(#glowLeft)"/>
+  <rect x="0" y="0" width="1360" height="760" rx="20" fill="url(#glowRight)"/>
+  <rect x="1" y="1" width="1358" height="758" rx="19" fill="none" stroke="#E2E8F0" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <g transform="translate(680, 0)" text-anchor="middle">
+    <rect x="-132" y="20" width="264" height="24" rx="12" fill="#EEF2FF" stroke="#C7D2FE" stroke-width="1"/>
+    <text x="0" y="36" class="mono" font-size="11" font-weight="700" fill="#4F46E5" letter-spacing="1.1">AGENT SKILL · OVERALL ARCHITECTURE</text>
+    <text x="0" y="76" class="sans" font-size="27" font-weight="700" fill="#0F172A">test-case-generation 整体架构</text>
+    <text x="0" y="102" class="sans" font-size="13.5" fill="#475569">规范分层引导 · 单一临时 IR 驱动 · 多格式确定性生成与双向维护闭环</text>
+  </g>
+
+  <!-- ==================== UPPER LAYER: CORE DATAFLOW ==================== -->
+  <rect x="44" y="124" width="1272" height="244" rx="16" fill="#FFFFFF" fill-opacity="0.76" stroke="#E2E8F0" stroke-width="1.2"/>
+  <rect x="64" y="136" width="204" height="24" rx="12" fill="#EFF6FF" stroke="#BFDBFE" stroke-width="1"/>
+  <text x="166" y="152" text-anchor="middle" class="sans" font-size="11.5" font-weight="700" fill="#2563EB">核心数据流 · 单一真相源驱动</text>
+
+  <!-- Card 1: Input & Design -->
+  <g filter="url(#cardShadow)">
+    <rect x="68" y="172" width="278" height="178" rx="14" fill="#FFFFFF" stroke="#DBEAFE" stroke-width="1.5"/>
+    <path d="M 82 172 H 332 Q 346 172 346 186 V 178 H 68 V 186 Q 68 172 82 172 Z" fill="#3B82F6"/>
+  </g>
+  <circle cx="94" cy="200" r="11.5" fill="#EFF6FF" stroke="#3B82F6" stroke-width="1.5"/>
+  <text x="94" y="204.5" text-anchor="middle" class="mono" font-size="11.5" font-weight="700" fill="#2563EB">1</text>
+  <text x="114" y="205" class="sans" font-size="15" font-weight="700" fill="#0F172A">需求输入与设计</text>
+
+  <rect x="84" y="222" width="246" height="52" rx="9" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1"/>
+  <text x="98" y="244" class="sans" font-size="13" font-weight="700" fill="#1E293B">多源需求材料</text>
+  <text x="98" y="263" class="sans" font-size="11.5" fill="#475569">PRD · 设计文档 · 接口说明 · 原型图</text>
+
+  <rect x="84" y="284" width="246" height="52" rx="9" fill="#EFF6FF" stroke="#93C5FD" stroke-width="1.1"/>
+  <text x="98" y="305" class="sans" font-size="12.5" font-weight="700" fill="#1E3A8A">只读审计与测试拆解</text>
+  <text x="98" y="324" class="mono" font-size="10.8" fill="#1D4ED8">audit_office_inputs.py · 测试设计</text>
+
+  <!-- Arrow 1 -> 2 -->
+  <line x1="346" y1="261" x2="382" y2="261" stroke="#64748B" stroke-width="2.2" marker-end="url(#arrowSlate)"/>
+
+  <!-- Card 2: Single Temporary IR -->
+  <g filter="url(#cardShadow)">
+    <rect x="390" y="172" width="266" height="178" rx="14" fill="#FFFFFF" stroke="#DDD6FE" stroke-width="1.6"/>
+    <path d="M 404 172 H 642 Q 656 172 656 186 V 178 H 390 V 186 Q 390 172 404 172 Z" fill="#7C3AED"/>
+  </g>
+  <circle cx="416" cy="200" r="11.5" fill="#F5F3FF" stroke="#7C3AED" stroke-width="1.5"/>
+  <text x="416" y="204.5" text-anchor="middle" class="mono" font-size="11.5" font-weight="700" fill="#6D28D9">2</text>
+  <text x="436" y="205" class="sans" font-size="15" font-weight="700" fill="#0F172A">单一临时 IR</text>
+
+  <rect x="406" y="222" width="234" height="60" rx="10" fill="url(#irCoreGrad)"/>
+  <text x="523" y="248" text-anchor="middle" class="sans" font-size="14.5" font-weight="700" fill="#FFFFFF">单一临时合并 IR</text>
+  <text x="523" y="269" text-anchor="middle" class="sans" font-size="11.5" fill="#DDD6FE">纯设计态 · 仅驻留系统临时目录</text>
+
+  <rect x="406" y="292" width="234" height="44" rx="9" fill="#F5F3FF" stroke="#DDD6FE" stroke-width="1"/>
+  <text x="523" y="311" text-anchor="middle" class="sans" font-size="11.5" font-weight="700" fill="#5B21B6">统一承载用例与需求追溯</text>
+  <text x="523" y="328" text-anchor="middle" class="sans" font-size="11" fill="#6D28D9">源头一致，杜绝多格式内容漂移</text>
+
+  <!-- Arrow 2 -> 3 -->
+  <line x1="656" y1="261" x2="692" y2="261" stroke="#64748B" stroke-width="2.2" marker-end="url(#arrowSlate)"/>
+
+  <!-- Card 3: Deterministic Render & Validation Engine -->
+  <g filter="url(#cardShadow)">
+    <rect x="700" y="172" width="266" height="178" rx="14" fill="#FFFFFF" stroke="#C7D2FE" stroke-width="1.6"/>
+    <path d="M 714 172 H 952 Q 966 172 966 186 V 178 H 700 V 186 Q 700 172 714 172 Z" fill="#4F46E5"/>
+  </g>
+  <circle cx="726" cy="200" r="11.5" fill="#EEF2FF" stroke="#4F46E5" stroke-width="1.5"/>
+  <text x="726" y="204.5" text-anchor="middle" class="mono" font-size="11.5" font-weight="700" fill="#4338CA">3</text>
+  <text x="746" y="205" class="sans" font-size="15" font-weight="700" fill="#0F172A">确定性渲染与校验</text>
+
+  <rect x="716" y="222" width="234" height="54" rx="10" fill="url(#engineCodeGrad)"/>
+  <text x="833" y="246" text-anchor="middle" class="mono" font-size="14.5" font-weight="700" fill="#FFFFFF">render_cases.py</text>
+  <text x="833" y="265" text-anchor="middle" class="sans" font-size="11.5" fill="#C7D2FE">一键多格式渲染 · 原子写入</text>
+
+  <rect x="716" y="286" width="234" height="50" rx="9" fill="#EEF2FF" stroke="#C7D2FE" stroke-width="1"/>
+  <text x="833" y="307" text-anchor="middle" class="sans" font-size="11.5" font-weight="700" fill="#3730A3">内置结构与跨源一致性校验</text>
+  <text x="833" y="326" text-anchor="middle" class="sans" font-size="11" fill="#4338CA">校验不通过自动回滚 · 零半成品残留</text>
+
+  <!-- Arrow 3 -> 4 -->
+  <line x1="966" y1="261" x2="1002" y2="261" stroke="#64748B" stroke-width="2.2" marker-end="url(#arrowSlate)"/>
+
+  <!-- Card 4: Multi-format Deliverables (No format internals) -->
+  <g filter="url(#cardShadow)">
+    <rect x="1010" y="172" width="282" height="178" rx="14" fill="#FFFFFF" stroke="#A7F3D0" stroke-width="1.6"/>
+    <path d="M 1024 172 H 1278 Q 1292 172 1292 186 V 178 H 1010 V 186 Q 1010 172 1024 172 Z" fill="#10B981"/>
+  </g>
+  <circle cx="1036" cy="200" r="11.5" fill="#ECFDF5" stroke="#10B981" stroke-width="1.5"/>
+  <text x="1036" y="204.5" text-anchor="middle" class="mono" font-size="11.5" font-weight="700" fill="#059669">4</text>
+  <text x="1056" y="205" class="sans" font-size="15" font-weight="700" fill="#0F172A">多格式一致交付</text>
+  <rect x="1208" y="189" width="68" height="21" rx="10.5" fill="#ECFDF5" stroke="#A7F3D0" stroke-width="1"/>
+  <text x="1242" y="203" text-anchor="middle" class="sans" font-size="10.5" font-weight="700" fill="#047857">交付目录</text>
+
+  <!-- 3 clean format badges -->
+  <rect x="1026" y="226" width="78" height="52" rx="10" fill="#EFF6FF" stroke="#BFDBFE" stroke-width="1.2"/>
+  <text x="1065" y="249" text-anchor="middle" class="sans" font-size="12.5" font-weight="700" fill="#1D4ED8">Markdown</text>
+  <text x="1065" y="267" text-anchor="middle" class="mono" font-size="11" fill="#3B82F6">.md</text>
+
+  <rect x="1112" y="226" width="78" height="52" rx="10" fill="#ECFDF5" stroke="#A7F3D0" stroke-width="1.2"/>
+  <text x="1151" y="249" text-anchor="middle" class="sans" font-size="12.5" font-weight="700" fill="#047857">Excel</text>
+  <text x="1151" y="267" text-anchor="middle" class="mono" font-size="11" fill="#10B981">.xlsx</text>
+
+  <rect x="1198" y="226" width="78" height="52" rx="10" fill="#FFF7ED" stroke="#FDBA74" stroke-width="1.2"/>
+  <text x="1237" y="249" text-anchor="middle" class="sans" font-size="12.5" font-weight="700" fill="#C2410C">XMind</text>
+  <text x="1237" y="267" text-anchor="middle" class="mono" font-size="11" fill="#EA580C">.xmind</text>
+
+  <rect x="1026" y="290" width="250" height="46" rx="9" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1"/>
+  <text x="1151" y="310" text-anchor="middle" class="sans" font-size="11.5" font-weight="700" fill="#1E293B">同源渲染 · 用例与追溯严格一致</text>
+  <text x="1151" y="327" text-anchor="middle" class="sans" font-size="11" fill="#64748B">仅保留最终产物，不残留临时文件</text>
+
+  <!-- ==================== ROUTING CORRIDOR (ZERO CROSSINGS) ==================== -->
+  <!--
+    Line 1 (Amber Return): Card A (408, 478) -> straight up -> Card 2 (408, 350)
+    Line 2 (Amber In):     Card 4 (1036, 350) -> y=394 -> x=440 -> Card A (440, 478)
+    Line 3 (Rose In):      Card 4 (1092, 350) -> y=424 -> x=640 -> Card B (640, 478)
+    Line 4 (Rose Return):  Card B (760, 478)  -> y=452 -> x=1148 -> Card 4 (1148, 350)
+    Line 5 (Cyan In):      Card 4 (1222, 350) -> straight down -> Card C (1222, 478)
+  -->
+
+  <!-- Line 1: Card A -> Card 2 -->
+  <path d="M 408 478 L 408 358" fill="none" stroke="#D97706" stroke-width="2.2" marker-end="url(#arrowAmber)"/>
+  <rect x="296" y="407" width="102" height="22" rx="11" fill="#FFFBEB" stroke="#FCD34D" stroke-width="1"/>
+  <text x="347" y="422" text-anchor="middle" class="sans" font-size="11" font-weight="700" fill="#B45309">修订回流 IR</text>
+
+  <!-- Line 2: Card 4 -> Card A -->
+  <path d="M 1036 350 L 1036 382 Q 1036 394 1024 394 L 452 394 Q 440 394 440 406 L 440 470" fill="none" stroke="#D97706" stroke-width="2.2" stroke-dasharray="6 4" marker-end="url(#arrowAmber)"/>
+  <rect x="644" y="382" width="196" height="24" rx="12" fill="#FFFBEB" stroke="#FCD34D" stroke-width="1"/>
+  <text x="742" y="398" text-anchor="middle" class="sans" font-size="11.5" font-weight="700" fill="#B45309">需求变更 / 对话确认维护</text>
+
+  <!-- Line 3: Card 4 -> Card B -->
+  <path d="M 1092 350 L 1092 412 Q 1092 424 1080 424 L 652 424 Q 640 424 640 436 L 640 470" fill="none" stroke="#E11D48" stroke-width="2.2" stroke-dasharray="6 4" marker-end="url(#arrowRose)"/>
+  <rect x="780" y="412" width="176" height="24" rx="12" fill="#FFF1F2" stroke="#FDA4AF" stroke-width="1"/>
+  <text x="868" y="428" text-anchor="middle" class="sans" font-size="11.5" font-weight="700" fill="#BE123C">人工直接编辑任一格式</text>
+
+  <!-- Line 4: Card B -> Card 4 -->
+  <path d="M 760 478 L 760 464 Q 760 452 772 452 L 1136 452 Q 1148 452 1148 440 L 1148 358" fill="none" stroke="#E11D48" stroke-width="2.2" marker-end="url(#arrowRose)"/>
+  <rect x="872" y="440" width="172" height="24" rx="12" fill="#FFF1F2" stroke="#FDA4AF" stroke-width="1"/>
+  <text x="958" y="456" text-anchor="middle" class="sans" font-size="11.5" font-weight="700" fill="#BE123C">规范化并跨格式回写</text>
+
+  <!-- Line 5: Card 4 -> Card C -->
+  <path d="M 1222 350 L 1222 470" fill="none" stroke="#0891B2" stroke-width="2.2" marker-end="url(#arrowCyan)"/>
+  <rect x="1164" y="405" width="116" height="24" rx="12" fill="#ECFEFF" stroke="#67E8F9" stroke-width="1"/>
+  <text x="1222" y="421" text-anchor="middle" class="sans" font-size="11.5" font-weight="700" fill="#0E7490">抽查与交付收口</text>
+
+  <!-- ==================== MIDDLE LAYER: 3 LIFECYCLE LOOPS ==================== -->
+
+  <!-- Card A: Conversation Maintenance -->
+  <g filter="url(#cardShadow)">
+    <rect x="68" y="478" width="386" height="118" rx="14" fill="#FFFFFF" stroke="#FDE68A" stroke-width="1.6"/>
+    <path d="M 82 478 H 440 Q 454 478 454 492 V 484 H 68 V 492 Q 68 478 82 478 Z" fill="#D97706"/>
+  </g>
+  <rect x="84" y="496" width="96" height="21" rx="10.5" fill="#FEF3C7"/>
+  <text x="132" y="510" text-anchor="middle" class="sans" font-size="10.8" font-weight="700" fill="#B45309">闭环一 · 对话维护</text>
+  <text x="192" y="511" class="sans" font-size="14" font-weight="700" fill="#0F172A">变更修订与口径收口</text>
+  <text x="84" y="538" class="mono" font-size="12" font-weight="700" fill="#92400E">case_baseline.py export</text>
+  <text x="84" y="560" class="sans" font-size="11.8" fill="#475569">无临时 IR 时从既有产物导出，修订后统一覆盖渲染</text>
+  <text x="84" y="579" class="sans" font-size="11.5" fill="#64748B">保持既有 ID 稳定，自动保留目标产物工作视图状态</text>
+
+  <!-- Card B: Manual Edit & Sync -->
+  <g filter="url(#cardShadow)">
+    <rect x="487" y="478" width="386" height="118" rx="14" fill="#FFFFFF" stroke="#FECDD3" stroke-width="1.6"/>
+    <path d="M 501 478 H 859 Q 873 478 873 492 V 484 H 487 V 492 Q 487 478 501 478 Z" fill="#E11D48"/>
+  </g>
+  <rect x="503" y="496" width="96" height="21" rx="10.5" fill="#FFE4E6"/>
+  <text x="551" y="510" text-anchor="middle" class="sans" font-size="10.8" font-weight="700" fill="#BE123C">闭环二 · 人工改稿</text>
+  <text x="611" y="511" class="sans" font-size="14" font-weight="700" fill="#0F172A">原地规范化与双向同步</text>
+  <text x="503" y="538" class="mono" font-size="12" font-weight="700" fill="#9F1239">sync_artifacts.py</text>
+  <text x="503" y="560" class="sans" font-size="11.8" fill="#475569">以手改成品为主源，自动刷新统计并同步其余格式</text>
+  <text x="503" y="579" class="sans" font-size="11.5" fill="#64748B">支持新增自动补号、全量重排与原子替换写回</text>
+
+  <!-- Card C: Inspect & Cleanup -->
+  <g filter="url(#cardShadow)">
+    <rect x="906" y="478" width="386" height="118" rx="14" fill="#FFFFFF" stroke="#A5F3FC" stroke-width="1.6"/>
+    <path d="M 920 478 H 1278 Q 1292 478 1292 492 V 484 H 906 V 492 Q 906 478 920 478 Z" fill="#0891B2"/>
+  </g>
+  <rect x="922" y="496" width="96" height="21" rx="10.5" fill="#CFFAFE"/>
+  <text x="970" y="510" text-anchor="middle" class="sans" font-size="10.8" font-weight="700" fill="#0E7490">闭环三 · 交付收口</text>
+  <text x="1030" y="511" class="sans" font-size="14" font-weight="700" fill="#0F172A">只读抽查与临时清理</text>
+  <text x="922" y="538" class="mono" font-size="12" font-weight="700" fill="#155E75">case_baseline.py inspect / cleanup</text>
+  <text x="922" y="560" class="sans" font-size="11.8" fill="#475569">抽查合并摘要、用例明细、关键词回扫与占位项</text>
+  <text x="922" y="579" class="sans" font-size="11.5" fill="#64748B">待确认归零且无待裁决变更后安全清理临时 IR</text>
+
+  <!-- ==================== BOTTOM LAYER: SKILL FOUNDATION ==================== -->
+  <rect x="44" y="618" width="1272" height="114" rx="16" fill="#FFFFFF" fill-opacity="0.82" stroke="#CBD5E1" stroke-width="1.2"/>
+  <rect x="64" y="629" width="218" height="22" rx="11" fill="#F1F5F9" stroke="#CBD5E1" stroke-width="1"/>
+  <text x="173" y="644" text-anchor="middle" class="sans" font-size="11" font-weight="700" fill="#334155">底层架构支撑 · 分层治理与回归防线</text>
+
+  <!-- Pillar 1: SKILL.md -->
+  <rect x="68" y="660" width="386" height="58" rx="10" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1"/>
+  <rect x="82" y="672" width="76" height="22" rx="6" fill="#EEF2FF"/>
+  <text x="120" y="687" text-anchor="middle" class="mono" font-size="11" font-weight="700" fill="#4338CA">SKILL.md</text>
+  <text x="170" y="687" class="sans" font-size="13" font-weight="700" fill="#0F172A">执行路由与必守红线</text>
+  <text x="82" y="708" class="sans" font-size="11.5" fill="#475569">常驻加载，定义阶段流程、元数据决策、命令入口与交付自检</text>
+
+  <!-- Pillar 2: references/ -->
+  <rect x="487" y="660" width="386" height="58" rx="10" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1"/>
+  <rect x="501" y="672" width="90" height="22" rx="6" fill="#F5F3FF"/>
+  <text x="546" y="687" text-anchor="middle" class="mono" font-size="11" font-weight="700" fill="#6D28D9">references/</text>
+  <text x="603" y="687" class="sans" font-size="13" font-weight="700" fill="#0F172A">按需加载的规范契约</text>
+  <text x="501" y="708" class="sans" font-size="11.5" fill="#475569">拆分测试设计规则、追溯收敛规范与各格式契约，按场景加载</text>
+
+  <!-- Pillar 3: scripts/ + tests/ -->
+  <rect x="906" y="660" width="386" height="58" rx="10" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1"/>
+  <rect x="920" y="672" width="118" height="22" rx="6" fill="#ECFDF5"/>
+  <text x="979" y="687" text-anchor="middle" class="mono" font-size="10.8" font-weight="700" fill="#047857">scripts/ + tests/</text>
+  <text x="1050" y="687" class="sans" font-size="13" font-weight="700" fill="#0F172A">确定性脚本与单测防线</text>
+  <text x="920" y="708" class="sans" font-size="11.5" fill="#475569">机械规则下沉脚本、报错带修复提示，全量确定性单测回归守护</text>
+</svg>

@@ -10805,5 +10805,1362 @@ class UnifiedThreeFormatTests(unittest.TestCase):
             self.assertIn("目标文件被占用", stderr.getvalue())
 
 
+class XMindTaskCheckboxTests(unittest.TestCase):
+    """Regression tests for native XMind org.xmind.ui.task checkboxes and sync preservation."""
+
+    @staticmethod
+    def _pack(entries: dict[str, bytes]) -> bytes:
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as archive:
+            for name, data in entries.items():
+                archive.writestr(name, data)
+        return buffer.getvalue()
+
+    @staticmethod
+    def _task_status(topic: dict) -> str | None:
+        extensions = topic.get("extensions")
+        if not isinstance(extensions, list):
+            return None
+        for entry in extensions:
+            if (
+                isinstance(entry, dict)
+                and entry.get("provider") == case_baseline.XMIND_TASK_EXTENSION_PROVIDER
+                and isinstance(entry.get("content"), dict)
+            ):
+                return entry["content"].get("status")
+        return None
+
+    @staticmethod
+    def _attached(topic: dict) -> list[dict]:
+        children = topic.get("children")
+        if not isinstance(children, dict):
+            return []
+        attached = children.get("attached")
+        return list(attached) if isinstance(attached, list) else []
+
+    @classmethod
+    def _find_topic(cls, topic: dict, title: str) -> dict | None:
+        if topic.get("title") == title:
+            return topic
+        for child in cls._attached(topic):
+            found = cls._find_topic(child, title)
+            if found is not None:
+                return found
+        return None
+
+    @staticmethod
+    def _multi_branch_ir() -> dict:
+        ir = valid_ir_two_cases()
+        base = deepcopy(ir["cases"][0])
+        ir["cases"] = [
+            {
+                **deepcopy(base),
+                "id": "TC-ZC-001",
+                "module": "账号模块",
+                "group": "注册分组",
+                "title": "分组用例一",
+            },
+            {
+                **deepcopy(base),
+                "id": "TC-ZC-002",
+                "module": "账号模块",
+                "group": "注册分组",
+                "title": "分组用例二",
+            },
+            {
+                **deepcopy(base),
+                "id": "TC-ZC-003",
+                "module": "账号模块",
+                "group": "",
+                "title": "无分组用例三",
+            },
+            {
+                **deepcopy(base),
+                "id": "TC-ZC-004",
+                "module": "风控模块",
+                "group": "",
+                "title": "风控用例四",
+            },
+        ]
+        ir["traceability"] = [
+            {
+                "id": "TRACE-REG-001",
+                "source": "注册PRD.md",
+                "location": "2.1",
+                "rule": "覆盖全部四个用例",
+                "status": "已覆盖",
+                "case_ids": ["TC-ZC-001", "TC-ZC-002", "TC-ZC-003", "TC-ZC-004"],
+            },
+            {
+                "id": "TRACE-REG-Q01",
+                "source": "注册PRD.md",
+                "location": "2.2",
+                "status": "待确认",
+                "issue": "风控阈值未明确",
+                "assumption": "暂按 5 次",
+                "question": "风控阈值具体是多少？",
+            },
+        ]
+        return ir
+
+    def _validate_entries(self, entries: dict[str, bytes]) -> list[str]:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "cases.xmind"
+            path.write_bytes(self._pack(entries))
+            return validate_xmind_cases.validate_xmind_file(path)
+
+    def test_default_render_emits_task_extensions_on_main_tree_only(self):
+        ir = self._multi_branch_ir()
+        files = build_xmind_files(ir)
+        self.assertEqual(self._validate_entries(files), [])
+
+        sheets = json.loads(files["content.json"].decode("utf-8"))
+        main_root = sheets[0]["rootTopic"]
+        expected_todo = [
+            {
+                "provider": "org.xmind.ui.task",
+                "content": {"status": "todo"},
+            }
+        ]
+        self.assertEqual(main_root.get("extensions"), expected_todo)
+
+        for title in (
+            "账号模块",
+            "注册分组",
+            "TC-ZC-001 分组用例一",
+            "TC-ZC-002 分组用例二",
+            "TC-ZC-003 无分组用例三",
+            "风控模块",
+            "TC-ZC-004 风控用例四",
+        ):
+            node = self._find_topic(main_root, title)
+            self.assertIsNotNone(node, title)
+            self.assertEqual(node.get("extensions"), expected_todo, title)
+
+        # Field nodes and their item children must NOT carry extensions.
+        case1 = self._find_topic(main_root, "TC-ZC-001 分组用例一")
+        assert case1 is not None
+        for field_topic in self._attached(case1):
+            self.assertNotIn("extensions", field_topic)
+            for item_topic in self._attached(field_topic):
+                self.assertNotIn("extensions", item_topic)
+
+        # Non-main sheets must NOT carry task extensions anywhere.
+        for sheet in sheets[1:]:
+            def assert_no_ext(topic: dict) -> None:
+                self.assertNotIn("extensions", topic)
+                for child in self._attached(topic):
+                    assert_no_ext(child)
+
+            assert_no_ext(sheet["rootTopic"])
+
+    def test_partial_and_full_task_status_rollup_and_invalid_status_guard(self):
+        ir = self._multi_branch_ir()
+        scenarios = [
+            (
+                "单个勾选不触发父级 done",
+                {"TC-ZC-001": "done"},
+                {
+                    "root": "todo",
+                    "账号模块": "todo",
+                    "注册分组": "todo",
+                    "风控模块": "todo",
+                    "TC-ZC-001 分组用例一": "done",
+                    "TC-ZC-002 分组用例二": "todo",
+                    "TC-ZC-003 无分组用例三": "todo",
+                    "TC-ZC-004 风控用例四": "todo",
+                },
+            ),
+            (
+                "子模块内全勾选仅子模块 done",
+                {"TC-ZC-001": "done", "TC-ZC-002": "done"},
+                {
+                    "root": "todo",
+                    "账号模块": "todo",
+                    "注册分组": "done",
+                    "风控模块": "todo",
+                },
+            ),
+            (
+                "模块内全部子项勾选仅该模块 done",
+                {"TC-ZC-001": "done", "TC-ZC-002": "done", "TC-ZC-003": "done"},
+                {
+                    "root": "todo",
+                    "账号模块": "done",
+                    "注册分组": "done",
+                    "风控模块": "todo",
+                },
+            ),
+            (
+                "全量勾选触发根主题 done",
+                {
+                    "TC-ZC-001": "done",
+                    "TC-ZC-002": "done",
+                    "TC-ZC-003": "done",
+                    "TC-ZC-004": "done",
+                },
+                {
+                    "root": "done",
+                    "账号模块": "done",
+                    "注册分组": "done",
+                    "风控模块": "done",
+                },
+            ),
+        ]
+        for label, statuses, expected in scenarios:
+            with self.subTest(label=label):
+                files = build_xmind_files(ir, case_task_statuses=statuses)
+                self.assertEqual(self._validate_entries(files), [])
+                sheets = json.loads(files["content.json"].decode("utf-8"))
+                main_root = sheets[0]["rootTopic"]
+                for key, exp_status in expected.items():
+                    node = main_root if key == "root" else self._find_topic(main_root, key)
+                    self.assertIsNotNone(node, key)
+                    self.assertEqual(self._task_status(node), exp_status, key)
+
+        with self.assertRaises(ValueError):
+            build_xmind_files(ir, case_task_statuses={"TC-ZC-001": "wip"})
+
+    def test_validator_rejects_missing_malformed_mismatched_and_forbidden_task_extensions(self):
+        ir = self._multi_branch_ir()
+
+        def mutate_and_validate(mutate, statuses=None) -> list[str]:
+            files = build_xmind_files(ir, case_task_statuses=statuses)
+            content = json.loads(files["content.json"].decode("utf-8"))
+            mutate(content)
+            mutated = {
+                **files,
+                "content.json": json.dumps(content, ensure_ascii=False).encode("utf-8"),
+            }
+            return self._validate_entries(mutated)
+
+        def set_ext(node: dict, ext) -> None:
+            if ext is None:
+                node.pop("extensions", None)
+            else:
+                node["extensions"] = ext
+
+        task_done = [{"provider": "org.xmind.ui.task", "content": {"status": "done"}}]
+        task_todo = [{"provider": "org.xmind.ui.task", "content": {"status": "todo"}}]
+
+        variants = [
+            (
+                "根主题缺任务扩展",
+                lambda c: set_ext(c[0]["rootTopic"], None),
+                None,
+                "缺少原生待办复选框扩展",
+            ),
+            (
+                "模块缺任务扩展",
+                lambda c: set_ext(self._find_topic(c[0]["rootTopic"], "账号模块"), None),
+                None,
+                "缺少原生待办复选框扩展",
+            ),
+            (
+                "子模块缺任务扩展",
+                lambda c: set_ext(self._find_topic(c[0]["rootTopic"], "注册分组"), None),
+                None,
+                "缺少原生待办复选框扩展",
+            ),
+            (
+                "用例缺任务扩展",
+                lambda c: set_ext(self._find_topic(c[0]["rootTopic"], "TC-ZC-001 分组用例一"), None),
+                None,
+                "缺少原生待办复选框扩展",
+            ),
+            (
+                "extensions 非数组",
+                lambda c: set_ext(self._find_topic(c[0]["rootTopic"], "TC-ZC-001 分组用例一"), "bad"),
+                None,
+                "extensions 必须为数组",
+            ),
+            (
+                "extensions 含非对象项",
+                lambda c: set_ext(self._find_topic(c[0]["rootTopic"], "TC-ZC-001 分组用例一"), ["bad"]),
+                None,
+                "extensions 项必须为对象",
+            ),
+            (
+                "重复 task 扩展",
+                lambda c: set_ext(
+                    self._find_topic(c[0]["rootTopic"], "TC-ZC-001 分组用例一"),
+                    task_todo + task_done,
+                ),
+                None,
+                "包含重复的 org.xmind.ui.task 扩展",
+            ),
+            (
+                "扩展对象含多余键",
+                lambda c: set_ext(
+                    self._find_topic(c[0]["rootTopic"], "TC-ZC-001 分组用例一"),
+                    [{"provider": "org.xmind.ui.task", "content": {"status": "todo"}, "extra": 1}],
+                ),
+                None,
+                "仅允许 provider 与 content",
+            ),
+            (
+                "content 含多余键",
+                lambda c: set_ext(
+                    self._find_topic(c[0]["rootTopic"], "TC-ZC-001 分组用例一"),
+                    [{"provider": "org.xmind.ui.task", "content": {"status": "todo", "progress": 1}}],
+                ),
+                None,
+                "仅允许 status",
+            ),
+            (
+                "非法 status 值",
+                lambda c: set_ext(
+                    self._find_topic(c[0]["rootTopic"], "TC-ZC-001 分组用例一"),
+                    [{"provider": "org.xmind.ui.task", "content": {"status": "checked"}}],
+                ),
+                None,
+                '任务状态必须为 "todo" 或 "done"',
+            ),
+            (
+                "子模块汇总状态不一致（应 done 实 todo）",
+                lambda c: set_ext(self._find_topic(c[0]["rootTopic"], "注册分组"), task_todo),
+                {"TC-ZC-001": "done", "TC-ZC-002": "done"},
+                '任务汇总状态应为 "done"',
+            ),
+            (
+                "模块汇总状态不一致（应 todo 实 done）",
+                lambda c: set_ext(self._find_topic(c[0]["rootTopic"], "账号模块"), task_done),
+                {"TC-ZC-001": "done"},
+                '任务汇总状态应为 "todo"',
+            ),
+            (
+                "根主题汇总状态不一致（应 done 实 todo）",
+                lambda c: set_ext(c[0]["rootTopic"], task_todo),
+                {"TC-ZC-001": "done", "TC-ZC-002": "done", "TC-ZC-003": "done", "TC-ZC-004": "done"},
+                '任务汇总状态应为 "done"',
+            ),
+            (
+                "字段节点禁止携带任务扩展",
+                lambda c: set_ext(
+                    self._attached(self._find_topic(c[0]["rootTopic"], "TC-ZC-001 分组用例一"))[0],
+                    task_todo,
+                ),
+                None,
+                "不得包含原生待办复选框扩展",
+            ),
+            (
+                "字段明细子节点禁止携带任务扩展",
+                lambda c: set_ext(
+                    self._attached(
+                        self._attached(self._find_topic(c[0]["rootTopic"], "TC-ZC-001 分组用例一"))[0]
+                    )[0],
+                    task_todo,
+                ),
+                None,
+                "不得包含原生待办复选框扩展",
+            ),
+            (
+                "需求追溯画布禁止携带任务扩展",
+                lambda c: set_ext(c[1]["rootTopic"], task_todo),
+                None,
+                "不得包含原生待办复选框扩展",
+            ),
+            (
+                "待确认项画布禁止携带任务扩展",
+                lambda c: set_ext(self._attached(c[2]["rootTopic"])[0], task_todo),
+                None,
+                "不得包含原生待办复选框扩展",
+            ),
+        ]
+        for label, mutate, statuses, expected_fragment in variants:
+            with self.subTest(label=label):
+                errors = mutate_and_validate(mutate, statuses=statuses)
+                self.assertTrue(
+                    any(expected_fragment in error for error in errors),
+                    f"{label}: {errors}",
+                )
+                self.assertTrue(
+                    any("sync_artifacts.py --from-xmind" in error for error in errors),
+                    f"{label}: missing fix hint in {errors}",
+                )
+
+    def test_sync_from_xmind_preserves_checkboxes_and_upgrades_missing_extensions(self):
+        example_ir = json.loads(
+            (ROOT / "assets" / "example-cases-baseline.json").read_text(encoding="utf-8")
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            xmind = root / "cases.xmind"
+            markdown = root / "cases.md"
+            excel = root / "cases.xlsx"
+
+            # 1) Simulate a client-saved XMind file (extra entries + TC-SLXQ-001 done)
+            files = build_xmind_files(example_ir, case_task_statuses={"TC-SLXQ-001": "done"})
+            content = json.loads(files["content.json"].decode("utf-8"))
+            content[0]["revisionId"] = "client-rev-id"
+            content[0]["zones"] = []
+            content[0]["rootTopic"]["labels"] = ["用例数量: 99 条"]
+            files["content.json"] = json.dumps(content, ensure_ascii=False).encode("utf-8")
+            files["Thumbnails/thumbnail.png"] = b"png-bytes"
+            xmind.write_bytes(self._pack(files))
+
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                code = sync_artifacts_main(
+                    [
+                        "--from-xmind", str(xmind),
+                        "--markdown", str(markdown),
+                        "--excel", str(excel),
+                    ]
+                )
+            self.assertEqual(code, 0)
+            self.assertEqual(validate_xmind_cases.validate_xmind_file(xmind), [])
+            self.assertEqual(
+                validate_bundle(markdown_path=markdown, excel_path=excel, xmind_path=xmind),
+                [],
+            )
+
+            with zipfile.ZipFile(xmind) as archive:
+                self.assertEqual(
+                    archive.namelist(),
+                    ["content.json", "metadata.json", "manifest.json"],
+                )
+                synced = json.loads(archive.read("content.json").decode("utf-8"))
+            main_root = synced[0]["rootTopic"]
+            self.assertEqual(self._task_status(main_root), "todo")
+            self.assertEqual(
+                self._task_status(self._find_topic(main_root, "示例功能")),
+                "todo",
+            )
+            self.assertEqual(
+                self._task_status(
+                    self._find_topic(main_root, "TC-SLXQ-001 填写全部有效参数后创建成功")
+                ),
+                "done",
+            )
+            self.assertEqual(
+                self._task_status(
+                    self._find_topic(main_root, "TC-SLXQ-002 必填字段为空时保存被拦截")
+                ),
+                "todo",
+            )
+
+            # 2) Tick the remaining case in XMind and re-sync -> parents roll up to done
+            case2 = self._find_topic(main_root, "TC-SLXQ-002 必填字段为空时保存被拦截")
+            assert case2 is not None
+            case2["extensions"][0]["content"]["status"] = "done"
+            with zipfile.ZipFile(xmind) as src:
+                entries = {name: src.read(name) for name in src.namelist()}
+            entries["content.json"] = json.dumps(synced, ensure_ascii=False).encode("utf-8")
+            xmind.write_bytes(self._pack(entries))
+
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                self.assertEqual(sync_artifacts_main(["--from-xmind", str(xmind)]), 0)
+            self.assertEqual(validate_xmind_cases.validate_xmind_file(xmind), [])
+            with zipfile.ZipFile(xmind) as archive:
+                all_done = json.loads(archive.read("content.json").decode("utf-8"))
+            all_done_root = all_done[0]["rootTopic"]
+            self.assertEqual(self._task_status(all_done_root), "done")
+            self.assertEqual(
+                self._task_status(self._find_topic(all_done_root, "示例模块")),
+                "done",
+            )
+            self.assertEqual(
+                self._task_status(self._find_topic(all_done_root, "示例功能")),
+                "done",
+            )
+
+            # 3) Archive without any task extensions upgrades cleanly via --from-xmind
+            def strip_extensions(topic: dict) -> None:
+                topic.pop("extensions", None)
+                for child in self._attached(topic):
+                    strip_extensions(child)
+
+            strip_extensions(all_done_root)
+            entries["content.json"] = json.dumps(all_done, ensure_ascii=False).encode("utf-8")
+            xmind.write_bytes(self._pack(entries))
+            self.assertTrue(validate_xmind_cases.validate_xmind_file(xmind))
+
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                self.assertEqual(sync_artifacts_main(["--from-xmind", str(xmind)]), 0)
+            self.assertEqual(validate_xmind_cases.validate_xmind_file(xmind), [])
+
+    def test_sync_preserves_checkboxes_across_renumber_assign_ids_and_cross_format_sync(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            xmind = root / "cases.xmind"
+            markdown = root / "cases.md"
+            excel = root / "cases.xlsx"
+
+            ir = valid_ir_two_cases()
+            xmind.write_bytes(
+                build_xmind_bytes(ir, case_task_statuses={"TC-ZC-002": "done"})
+            )
+
+            # 1) --from-xmind --renumber preserves done status on the renumbered ID
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                code = sync_artifacts_main(
+                    [
+                        "--from-xmind", str(xmind),
+                        "--markdown", str(markdown),
+                        "--excel", str(excel),
+                        "--renumber",
+                        "--id-prefix", "TC-RN",
+                    ]
+                )
+            self.assertEqual(code, 0)
+            self.assertEqual(validate_xmind_cases.validate_xmind_file(xmind), [])
+            by_id, _ = case_baseline.extract_xmind_case_task_statuses(xmind)
+            self.assertEqual(by_id, {"TC-RN-001": "todo", "TC-RN-002": "done"})
+
+            # 2) --from-xmind --assign-ids preserves checked state on new unassigned case
+            #    and adds default todo checkbox on a new case missing extensions
+            with zipfile.ZipFile(xmind) as src:
+                entries = {name: src.read(name) for name in src.namelist()}
+            content = json.loads(entries["content.json"].decode("utf-8"))
+            module_children = content[0]["rootTopic"]["children"]["attached"][0]["children"]["attached"]
+            template_case = deepcopy(module_children[0])
+            new_done_case = deepcopy(template_case)
+            new_done_case["id"] = "manual-new-done-id"
+            new_done_case["title"] = "TC-NEW 新增已勾选用例"
+            new_done_case["extensions"] = [
+                {"provider": "org.xmind.ui.task", "content": {"status": "done"}}
+            ]
+            new_plain_case = deepcopy(template_case)
+            new_plain_case["id"] = "manual-new-plain-id"
+            new_plain_case["title"] = "新增未带扩展用例"
+            new_plain_case.pop("extensions", None)
+            module_children.extend([new_done_case, new_plain_case])
+            entries["content.json"] = json.dumps(content, ensure_ascii=False).encode("utf-8")
+            xmind.write_bytes(self._pack(entries))
+
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                code = sync_artifacts_main(
+                    [
+                        "--from-xmind", str(xmind),
+                        "--markdown", str(markdown),
+                        "--excel", str(excel),
+                        "--assign-ids",
+                        "--id-prefix", "TC-RN",
+                    ]
+                )
+            self.assertEqual(code, 0)
+            self.assertEqual(validate_xmind_cases.validate_xmind_file(xmind), [])
+            by_id, _ = case_baseline.extract_xmind_case_task_statuses(xmind)
+            self.assertEqual(
+                by_id,
+                {
+                    "TC-RN-001": "todo",
+                    "TC-RN-002": "done",
+                    "TC-RN-003": "done",
+                    "TC-RN-004": "todo",
+                },
+            )
+
+            # 3) --from-markdown syncing to existing --xmind preserves checked states
+            md_text = markdown.read_text(encoding="utf-8").replace(
+                "TC-RN-002 ", "TC-RN-002 已微调-"
+            )
+            markdown.write_text(md_text, encoding="utf-8")
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                code = sync_artifacts_main(
+                    ["--from-markdown", str(markdown), "--xmind", str(xmind)]
+                )
+            self.assertEqual(code, 0)
+            self.assertEqual(validate_xmind_cases.validate_xmind_file(xmind), [])
+            by_id, _ = case_baseline.extract_xmind_case_task_statuses(xmind)
+            self.assertEqual(
+                by_id,
+                {
+                    "TC-RN-001": "todo",
+                    "TC-RN-002": "done",
+                    "TC-RN-003": "done",
+                    "TC-RN-004": "todo",
+                },
+            )
+
+            # 4) --from-excel syncing to existing --xmind also preserves checked states
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                code = sync_artifacts_main(
+                    ["--from-excel", str(excel), "--xmind", str(xmind)]
+                )
+            self.assertEqual(code, 0)
+            self.assertEqual(validate_xmind_cases.validate_xmind_file(xmind), [])
+            by_id, _ = case_baseline.extract_xmind_case_task_statuses(xmind)
+            self.assertEqual(
+                by_id,
+                {
+                    "TC-RN-001": "todo",
+                    "TC-RN-002": "done",
+                    "TC-RN-003": "done",
+                    "TC-RN-004": "todo",
+                },
+            )
+
+            # 5) Deleting a checked case in Markdown + --renumber must not leak its old status
+            #    onto a surviving case that inherits the deleted ID.
+            del_ir = valid_ir_two_cases()
+            del_ir["cases"][0]["module"] = "模块乙"
+            del_ir["cases"][1]["module"] = "模块甲"
+            del_md = root / "delete_renumber.md"
+            del_xm = root / "delete_renumber.xmind"
+            del_xm.write_bytes(
+                build_xmind_bytes(
+                    del_ir,
+                    case_task_statuses={"TC-ZC-001": "done", "TC-ZC-002": "todo"},
+                )
+            )
+            survivor_ir = deepcopy(del_ir)
+            survivor_ir["cases"] = [survivor_ir["cases"][1]]
+            survivor_ir["traceability"][0]["case_ids"] = ["TC-ZC-002"]
+            del_md.write_text(
+                render_markdown(normalize_baseline(survivor_ir)), encoding="utf-8"
+            )
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                code = sync_artifacts_main(
+                    [
+                        "--from-markdown", str(del_md),
+                        "--xmind", str(del_xm),
+                        "--renumber",
+                    ]
+                )
+            self.assertEqual(code, 0)
+            self.assertEqual(validate_xmind_cases.validate_xmind_file(del_xm), [])
+            by_id, _ = case_baseline.extract_xmind_case_task_statuses(del_xm)
+            self.assertEqual(by_id, {"TC-ZC-001": "todo"})
+
+
+class XMindFoldStateTests(unittest.TestCase):
+    """Regression tests for default case folding, strict validation, and sync preservation."""
+
+    @staticmethod
+    def _pack(entries: dict[str, bytes]) -> bytes:
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as archive:
+            for name, data in entries.items():
+                archive.writestr(name, data)
+        return buffer.getvalue()
+
+    @staticmethod
+    def _attached(topic: dict) -> list[dict]:
+        children = topic.get("children")
+        if not isinstance(children, dict):
+            return []
+        attached = children.get("attached")
+        return list(attached) if isinstance(attached, list) else []
+
+    @classmethod
+    def _find_topic(cls, topic: dict, title: str) -> dict | None:
+        if topic.get("title") == title:
+            return topic
+        for child in cls._attached(topic):
+            found = cls._find_topic(child, title)
+            if found is not None:
+                return found
+        return None
+
+    def _validate_entries(self, entries: dict[str, bytes]) -> list[str]:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "cases.xmind"
+            path.write_bytes(self._pack(entries))
+            return validate_xmind_cases.validate_xmind_file(path)
+
+    def test_default_render_folds_case_nodes_only_and_supports_explicit_folded_keys(self):
+        ir = XMindTaskCheckboxTests._multi_branch_ir()
+        files = build_xmind_files(ir)
+        self.assertEqual(self._validate_entries(files), [])
+        self.assertEqual(build_xmind_bytes(ir), build_xmind_bytes(ir))
+
+        sheets = json.loads(files["content.json"].decode("utf-8"))
+        main_root = sheets[0]["rootTopic"]
+        self.assertNotIn("branch", main_root)
+        for expanded_title in ("账号模块", "注册分组", "风控模块"):
+            node = self._find_topic(main_root, expanded_title)
+            self.assertIsNotNone(node, expanded_title)
+            self.assertNotIn("branch", node, expanded_title)
+
+        for case_title in (
+            "TC-ZC-001 分组用例一",
+            "TC-ZC-002 分组用例二",
+            "TC-ZC-003 无分组用例三",
+            "TC-ZC-004 风控用例四",
+        ):
+            case_node = self._find_topic(main_root, case_title)
+            self.assertIsNotNone(case_node, case_title)
+            self.assertEqual(case_node.get("branch"), "folded", case_title)
+            for field_node in self._attached(case_node):
+                self.assertNotIn("branch", field_node)
+                for item_node in self._attached(field_node):
+                    self.assertNotIn("branch", item_node)
+
+        # Traceability & pending sheets default to expanded everywhere.
+        for sheet in sheets[1:]:
+            def assert_expanded(topic: dict) -> None:
+                self.assertNotIn("branch", topic)
+                for child in self._attached(topic):
+                    assert_expanded(child)
+
+            assert_expanded(sheet["rootTopic"])
+
+        # Explicit empty set -> completely expanded archive.
+        expanded_files = build_xmind_files(ir, folded_keys=set())
+        self.assertEqual(self._validate_entries(expanded_files), [])
+        expanded_sheets = json.loads(expanded_files["content.json"].decode("utf-8"))
+        for case_title in (
+            "TC-ZC-001 分组用例一",
+            "TC-ZC-004 风控用例四",
+        ):
+            self.assertNotIn(
+                "branch",
+                self._find_topic(expanded_sheets[0]["rootTopic"], case_title),
+            )
+
+        # Explicit folded keys across all sheets & levels.
+        custom_folded = {
+            ("main", "root"),
+            ("main", "module", "风控模块"),
+            ("main", "group", "账号模块", "注册分组"),
+            ("main", "case", "TC-ZC-002"),
+            ("main", "field", "TC-ZC-001", "测试步骤"),
+            ("trace", "root"),
+            ("trace", "entry", "TRACE-REG-001"),
+            ("pending", "root"),
+            ("pending", "entry", "TRACE-REG-Q01"),
+        }
+        custom_files = build_xmind_files(ir, folded_keys=custom_folded)
+        self.assertEqual(self._validate_entries(custom_files), [])
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "custom.xmind"
+            path.write_bytes(self._pack(custom_files))
+            extracted = case_baseline.extract_xmind_folded_state(path)
+        self.assertEqual(extracted.folded_keys, custom_folded)
+        self.assertEqual(
+            extracted.known_case_ids,
+            {"TC-ZC-001", "TC-ZC-002", "TC-ZC-003", "TC-ZC-004"},
+        )
+
+        # Invalid folded_keys inputs raise ValueError.
+        with self.assertRaises(ValueError):
+            build_xmind_files(ir, folded_keys="bad")  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            build_xmind_files(ir, folded_keys={("main", 123)})  # type: ignore[arg-type]
+
+    def test_validator_rejects_invalid_branch_values_and_leaf_folds(self):
+        ir = XMindTaskCheckboxTests._multi_branch_ir()
+
+        def mutate_and_validate(mutate) -> list[str]:
+            files = build_xmind_files(ir)
+            content = json.loads(files["content.json"].decode("utf-8"))
+            mutate(content)
+            mutated = {
+                **files,
+                "content.json": json.dumps(content, ensure_ascii=False).encode("utf-8"),
+            }
+            return self._validate_entries(mutated)
+
+        def set_branch(node: dict, value) -> None:
+            node["branch"] = value
+
+        variants = [
+            (
+                "非法 branch 字符串 unfolded",
+                lambda c: set_branch(
+                    self._find_topic(c[0]["rootTopic"], "TC-ZC-001 分组用例一"),
+                    "unfolded",
+                ),
+                'branch 字段仅允许 "folded"',
+            ),
+            (
+                "非法 branch 布尔值",
+                lambda c: set_branch(
+                    self._find_topic(c[0]["rootTopic"], "账号模块"),
+                    True,
+                ),
+                'branch 字段仅允许 "folded"',
+            ),
+            (
+                "主画布叶子条目不得折叠",
+                lambda c: set_branch(
+                    self._attached(
+                        self._attached(
+                            self._find_topic(c[0]["rootTopic"], "TC-ZC-001 分组用例一")
+                        )[0]
+                    )[0],
+                    "folded",
+                ),
+                "没有子主题，不得设置折叠状态",
+            ),
+            (
+                "需求追溯叶子条目不得折叠",
+                lambda c: set_branch(
+                    self._attached(self._attached(c[1]["rootTopic"])[0])[0],
+                    "folded",
+                ),
+                "没有子主题，不得设置折叠状态",
+            ),
+            (
+                "待确认项叶子条目不得折叠",
+                lambda c: set_branch(
+                    self._attached(self._attached(c[2]["rootTopic"])[0])[0],
+                    "folded",
+                ),
+                "没有子主题，不得设置折叠状态",
+            ),
+        ]
+        for label, mutate, expected_fragment in variants:
+            with self.subTest(label=label):
+                errors = mutate_and_validate(mutate)
+                self.assertTrue(
+                    any(expected_fragment in error for error in errors),
+                    f"{label}: {errors}",
+                )
+                self.assertTrue(
+                    any("sync_artifacts.py --from-xmind" in error for error in errors),
+                    f"{label}: {errors}",
+                )
+
+        # Malformed children on a folded topic must report the children error without a
+        # spurious cascading "没有子主题，不得设置折叠状态" message.
+        malformed_children_errors = mutate_and_validate(
+            lambda c: self._find_topic(
+                c[0]["rootTopic"], "TC-ZC-001 分组用例一"
+            ).__setitem__("children", "bad")
+        )
+        self.assertTrue(
+            any("children 必须为对象" in error for error in malformed_children_errors),
+            malformed_children_errors,
+        )
+        self.assertFalse(
+            any("没有子主题，不得设置折叠状态" in error for error in malformed_children_errors),
+            malformed_children_errors,
+        )
+
+    def test_sync_preserves_mixed_folded_and_expanded_states_and_handles_edge_cases(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            xmind = root / "cases.xmind"
+            markdown = root / "cases.md"
+            excel = root / "cases.xlsx"
+
+            ir = XMindTaskCheckboxTests._multi_branch_ir()
+            # Start with mixed state: TC-ZC-001 expanded + field folded, TC-ZC-002 folded,
+            # TC-ZC-003 expanded, TC-ZC-004 folded + module/group/trace/pending folded.
+            initial_folded = {
+                ("main", "module", "风控模块"),
+                ("main", "group", "账号模块", "注册分组"),
+                ("main", "case", "TC-ZC-002"),
+                ("main", "case", "TC-ZC-004"),
+                ("main", "field", "TC-ZC-001", "测试步骤"),
+                ("trace", "entry", "TRACE-REG-001"),
+                ("pending", "entry", "TRACE-REG-Q01"),
+            }
+            files = build_xmind_files(
+                ir,
+                case_task_statuses={"TC-ZC-001": "done"},
+                folded_keys=initial_folded,
+            )
+            # Also inject client noise + an invalid leaf fold flag to verify sync cleans it up.
+            content = json.loads(files["content.json"].decode("utf-8"))
+            case1 = self._find_topic(content[0]["rootTopic"], "TC-ZC-001 分组用例一")
+            assert case1 is not None
+            self._attached(self._attached(case1)[0])[0]["branch"] = "folded"
+            files["content.json"] = json.dumps(content, ensure_ascii=False).encode("utf-8")
+            files["Thumbnails/thumbnail.png"] = b"png-bytes"
+            xmind.write_bytes(self._pack(files))
+
+            # 1) --from-xmind preserves mixed expanded/folded + checkboxes and cleans leaf fold
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                code = sync_artifacts_main(
+                    [
+                        "--from-xmind", str(xmind),
+                        "--markdown", str(markdown),
+                        "--excel", str(excel),
+                    ]
+                )
+            self.assertEqual(code, 0)
+            self.assertEqual(validate_xmind_cases.validate_xmind_file(xmind), [])
+            state = case_baseline.extract_xmind_folded_state(xmind)
+            self.assertEqual(state.folded_keys, initial_folded)
+            by_id, _ = case_baseline.extract_xmind_case_task_statuses(xmind)
+            self.assertEqual(by_id["TC-ZC-001"], "done")
+
+            # 2) --from-xmind --renumber remaps case & field fold keys without losing expanded cases
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                code = sync_artifacts_main(
+                    [
+                        "--from-xmind", str(xmind),
+                        "--markdown", str(markdown),
+                        "--excel", str(excel),
+                        "--renumber",
+                        "--id-prefix", "TC-FD",
+                    ]
+                )
+            self.assertEqual(code, 0)
+            self.assertEqual(validate_xmind_cases.validate_xmind_file(xmind), [])
+            expected_after_renumber = {
+                ("main", "module", "风控模块"),
+                ("main", "group", "账号模块", "注册分组"),
+                ("main", "case", "TC-FD-002"),
+                ("main", "case", "TC-FD-004"),
+                ("main", "field", "TC-FD-001", "测试步骤"),
+                ("trace", "entry", "TRACE-REG-001"),
+                ("pending", "entry", "TRACE-REG-Q01"),
+            }
+            self.assertEqual(
+                case_baseline.extract_xmind_folded_state(xmind).folded_keys,
+                expected_after_renumber,
+            )
+
+            # 3) --from-xmind --assign-ids preserves folded/expanded + field fold on new cases
+            with zipfile.ZipFile(xmind) as src:
+                entries = {name: src.read(name) for name in src.namelist()}
+            content = json.loads(entries["content.json"].decode("utf-8"))
+            module_children = content[0]["rootTopic"]["children"]["attached"][0]["children"]["attached"]
+            template_case = deepcopy(module_children[-1])
+
+            new_folded_case = deepcopy(template_case)
+            new_folded_case["id"] = "manual-folded-case"
+            new_folded_case["title"] = "TC-NEW 新增折叠用例"
+            new_folded_case["branch"] = "folded"
+
+            new_expanded_case = deepcopy(template_case)
+            new_expanded_case["id"] = "manual-expanded-case"
+            new_expanded_case["title"] = "新增展开用例"
+            new_expanded_case.pop("branch", None)
+            self._find_topic(new_expanded_case, "预期结果")["branch"] = "folded"
+
+            module_children.extend([new_folded_case, new_expanded_case])
+            entries["content.json"] = json.dumps(content, ensure_ascii=False).encode("utf-8")
+            xmind.write_bytes(self._pack(entries))
+
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                code = sync_artifacts_main(
+                    [
+                        "--from-xmind", str(xmind),
+                        "--markdown", str(markdown),
+                        "--excel", str(excel),
+                        "--assign-ids",
+                        "--id-prefix", "TC-FD",
+                    ]
+                )
+            self.assertEqual(code, 0)
+            self.assertEqual(validate_xmind_cases.validate_xmind_file(xmind), [])
+            after_assign = case_baseline.extract_xmind_folded_state(xmind).folded_keys
+            self.assertEqual(
+                after_assign,
+                expected_after_renumber
+                | {
+                    ("main", "case", "TC-FD-005"),
+                    ("main", "field", "TC-FD-006", "预期结果"),
+                },
+            )
+            self.assertNotIn(("main", "case", "TC-FD-006"), after_assign)
+
+            # 4) Cross-format sync (--from-markdown -> existing --xmind):
+            #    existing cases keep their expanded/folded state, while a brand-new case
+            #    added in Markdown defaults to folded.
+            exported_ir, export_errors, _ = case_baseline.parse_markdown_text(
+                markdown.read_text(encoding="utf-8")
+            )
+            self.assertEqual(export_errors, [])
+            brand_new_case = deepcopy(exported_ir["cases"][0])
+            brand_new_case["id"] = "TC-FD-007"
+            brand_new_case["title"] = "来自Markdown的新增用例"
+            exported_ir["cases"].append(brand_new_case)
+            exported_ir["traceability"][0]["case_ids"].append("TC-FD-007")
+            markdown.write_text(
+                render_markdown(normalize_baseline(exported_ir)), encoding="utf-8"
+            )
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                code = sync_artifacts_main(
+                    ["--from-markdown", str(markdown), "--xmind", str(xmind)]
+                )
+            self.assertEqual(code, 0)
+            self.assertEqual(validate_xmind_cases.validate_xmind_file(xmind), [])
+            after_md_sync = case_baseline.extract_xmind_folded_state(xmind).folded_keys
+            self.assertEqual(
+                after_md_sync,
+                after_assign | {("main", "case", "TC-FD-007")},
+            )
+            self.assertNotIn(("main", "case", "TC-FD-001"), after_md_sync)
+
+            # 4b) Cross-format sync (--from-excel -> existing --xmind) also preserves
+            #     existing expanded/folded states and folds brand-new Excel cases.
+            excel_ir = deepcopy(exported_ir)
+            excel_new_case = deepcopy(excel_ir["cases"][0])
+            excel_new_case["id"] = "TC-FD-008"
+            excel_new_case["title"] = "来自Excel的新增用例"
+            excel_ir["cases"].append(excel_new_case)
+            excel_ir["traceability"][0]["case_ids"].append("TC-FD-008")
+            save_workbook_atomic(build_workbook_from_ir(normalize_baseline(excel_ir)), excel)
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                code = sync_artifacts_main(
+                    ["--from-excel", str(excel), "--xmind", str(xmind)]
+                )
+            self.assertEqual(code, 0)
+            self.assertEqual(validate_xmind_cases.validate_xmind_file(xmind), [])
+            after_excel_sync = case_baseline.extract_xmind_folded_state(xmind).folded_keys
+            self.assertEqual(
+                after_excel_sync,
+                after_md_sync | {("main", "case", "TC-FD-008")},
+            )
+            self.assertNotIn(("main", "case", "TC-FD-001"), after_excel_sync)
+
+            # 5) --from-markdown -> brand-new non-existent --xmind folds all cases by default
+            fresh_xmind = root / "brand_new.xmind"
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                code = sync_artifacts_main(
+                    ["--from-markdown", str(markdown), "--xmind", str(fresh_xmind)]
+                )
+            self.assertEqual(code, 0)
+            self.assertEqual(validate_xmind_cases.validate_xmind_file(fresh_xmind), [])
+            self.assertEqual(
+                case_baseline.extract_xmind_folded_state(fresh_xmind).folded_keys,
+                {("main", "case", case["id"]) for case in exported_ir["cases"]},
+            )
+
+            # 6) Deleting an expanded case (with folded field) + --renumber must NOT leak
+            #    its state onto a surviving folded case inheriting the deleted ID.
+            del_ir = valid_ir_two_cases()
+            del_ir["cases"][0]["module"] = "模块乙"
+            del_ir["cases"][1]["module"] = "模块甲"
+            del_md = root / "delete_fold_renumber.md"
+            del_xm = root / "delete_fold_renumber.xmind"
+            del_xm.write_bytes(
+                build_xmind_bytes(
+                    del_ir,
+                    folded_keys={
+                        ("main", "field", "TC-ZC-001", "测试步骤"),
+                        ("main", "case", "TC-ZC-002"),
+                    },
+                )
+            )
+            survivor_ir = deepcopy(del_ir)
+            survivor_ir["cases"] = [survivor_ir["cases"][1]]
+            survivor_ir["traceability"][0]["case_ids"] = ["TC-ZC-002"]
+            del_md.write_text(
+                render_markdown(normalize_baseline(survivor_ir)), encoding="utf-8"
+            )
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                code = sync_artifacts_main(
+                    [
+                        "--from-markdown", str(del_md),
+                        "--xmind", str(del_xm),
+                        "--renumber",
+                    ]
+                )
+            self.assertEqual(code, 0)
+            self.assertEqual(validate_xmind_cases.validate_xmind_file(del_xm), [])
+            self.assertEqual(
+                case_baseline.extract_xmind_folded_state(del_xm).folded_keys,
+                {("main", "case", "TC-ZC-001")},
+            )
+
+    def test_render_cases_force_preserves_xmind_view_state_and_supports_reset(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            baseline = root / "ir.json"
+            markdown = root / "cases.md"
+            excel = root / "cases.xlsx"
+            xmind = root / "cases.xmind"
+
+            ir = XMindTaskCheckboxTests._multi_branch_ir()
+            initial_folded = {
+                ("main", "module", "风控模块"),
+                ("main", "group", "账号模块", "注册分组"),
+                ("main", "case", "TC-ZC-002"),
+                ("main", "case", "TC-ZC-004"),
+                ("main", "field", "TC-ZC-001", "测试步骤"),
+                ("trace", "entry", "TRACE-REG-001"),
+                ("pending", "entry", "TRACE-REG-Q01"),
+            }
+            initial_statuses = {"TC-ZC-001": "done", "TC-ZC-002": "done"}
+            baseline.write_text(
+                json.dumps(ir, ensure_ascii=False), encoding="utf-8"
+            )
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                self.assertEqual(
+                    render_cases_main(
+                        [
+                            "--baseline", str(baseline),
+                            "--markdown", str(markdown),
+                            "--excel", str(excel),
+                            "--xmind", str(xmind),
+                        ]
+                    ),
+                    0,
+                )
+
+            # Simulate user checking cases, expanding/folding topics, and saving in XMind client.
+            client_files = build_xmind_files(
+                ir,
+                case_task_statuses=initial_statuses,
+                folded_keys=initial_folded,
+            )
+            client_files["Thumbnails/thumbnail.png"] = b"png-bytes"
+            xmind.write_bytes(self._pack(client_files))
+
+            # Export -> edit IR (update TC-ZC-001, delete TC-ZC-003, add TC-ZC-005) -> render_cases --force.
+            exported_path = root / "exported.json"
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                self.assertEqual(
+                    case_baseline.main(
+                        [
+                            "export",
+                            "--markdown", str(markdown),
+                            "--excel", str(excel),
+                            "--xmind", str(xmind),
+                            "--output", str(exported_path),
+                            "--force",
+                        ]
+                    ),
+                    0,
+                )
+            edited_ir = json.loads(exported_path.read_text(encoding="utf-8"))
+            edited_ir["cases"] = [
+                case for case in edited_ir["cases"] if case["id"] != "TC-ZC-003"
+            ]
+            edited_ir["cases"][0]["title"] = "分组用例一修订版"
+            edited_ir["cases"][0]["expected_results"] = ["修订后的页面展示空白"]
+            new_case = deepcopy(edited_ir["cases"][-1])
+            new_case["id"] = "TC-ZC-005"
+            new_case["title"] = "风控新增用例五"
+            edited_ir["cases"].append(new_case)
+            edited_ir["traceability"][0]["case_ids"] = [
+                "TC-ZC-001",
+                "TC-ZC-002",
+                "TC-ZC-004",
+                "TC-ZC-005",
+            ]
+            exported_path.write_text(
+                json.dumps(edited_ir, ensure_ascii=False), encoding="utf-8"
+            )
+
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                code = render_cases_main(
+                    [
+                        "--baseline", str(exported_path),
+                        "--markdown", str(markdown),
+                        "--excel", str(excel),
+                        "--xmind", str(xmind),
+                        "--force",
+                    ]
+                )
+            self.assertEqual(code, 0)
+            self.assertEqual(validate_xmind_cases.validate_xmind_file(xmind), [])
+            self.assertEqual(
+                validate_bundle(
+                    markdown_path=markdown, excel_path=excel, xmind_path=xmind
+                ),
+                [],
+            )
+
+            # Archive is cleaned back to the 3 deterministic entries.
+            with zipfile.ZipFile(xmind) as archive:
+                self.assertEqual(
+                    archive.namelist(),
+                    ["content.json", "metadata.json", "manifest.json"],
+                )
+                content = json.loads(archive.read("content.json").decode("utf-8"))
+
+            # Task statuses preserved + parent rollup recomputed after deleting TC-ZC-003.
+            by_id, _ = case_baseline.extract_xmind_case_task_statuses(xmind)
+            self.assertEqual(
+                by_id,
+                {
+                    "TC-ZC-001": "done",
+                    "TC-ZC-002": "done",
+                    "TC-ZC-004": "todo",
+                    "TC-ZC-005": "todo",
+                },
+            )
+            main_root = content[0]["rootTopic"]
+            self.assertEqual(XMindTaskCheckboxTests._task_status(main_root), "todo")
+            self.assertEqual(
+                XMindTaskCheckboxTests._task_status(
+                    self._find_topic(main_root, "账号模块")
+                ),
+                "done",
+            )
+            self.assertEqual(
+                XMindTaskCheckboxTests._task_status(
+                    self._find_topic(main_root, "注册分组")
+                ),
+                "done",
+            )
+            self.assertEqual(
+                XMindTaskCheckboxTests._task_status(
+                    self._find_topic(main_root, "风控模块")
+                ),
+                "todo",
+            )
+
+            # Folded/expanded states preserved for existing nodes, while TC-ZC-005 defaults to folded.
+            self.assertEqual(
+                case_baseline.extract_xmind_folded_state(xmind).folded_keys,
+                initial_folded | {("main", "case", "TC-ZC-005")},
+            )
+            self.assertIn("分组用例一修订版", markdown.read_text(encoding="utf-8"))
+            self.assertIn("TC-ZC-005", markdown.read_text(encoding="utf-8"))
+
+            # Explicit --reset-xmind-state clears progress and restores default case folding.
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                code = render_cases_main(
+                    [
+                        "--baseline", str(exported_path),
+                        "--xmind", str(xmind),
+                        "--force",
+                        "--reset-xmind-state",
+                    ]
+                )
+            self.assertEqual(code, 0)
+            self.assertEqual(validate_xmind_cases.validate_xmind_file(xmind), [])
+            reset_by_id, _ = case_baseline.extract_xmind_case_task_statuses(xmind)
+            self.assertEqual(
+                reset_by_id,
+                {
+                    "TC-ZC-001": "todo",
+                    "TC-ZC-002": "todo",
+                    "TC-ZC-004": "todo",
+                    "TC-ZC-005": "todo",
+                },
+            )
+            self.assertEqual(
+                case_baseline.extract_xmind_folded_state(xmind).folded_keys,
+                {
+                    ("main", "case", "TC-ZC-001"),
+                    ("main", "case", "TC-ZC-002"),
+                    ("main", "case", "TC-ZC-004"),
+                    ("main", "case", "TC-ZC-005"),
+                },
+            )
+
+            # --reset-xmind-state without --xmind is rejected by CLI parser.
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as ctx:
+                render_cases_main(
+                    [
+                        "--baseline", str(exported_path),
+                        "--markdown", str(markdown),
+                        "--force",
+                        "--reset-xmind-state",
+                    ]
+                )
+            self.assertEqual(ctx.exception.code, 2)
+
+            # Overwriting a corrupted .xmind falls back cleanly with a stderr warning.
+            xmind.write_bytes(b"not-a-zip")
+            stderr = io.StringIO()
+            with redirect_stdout(io.StringIO()), redirect_stderr(stderr):
+                code = render_cases_main(
+                    [
+                        "--baseline", str(exported_path),
+                        "--xmind", str(xmind),
+                        "--force",
+                    ]
+                )
+            self.assertEqual(code, 0)
+            self.assertIn("无法读取视图状态", stderr.getvalue())
+            self.assertEqual(validate_xmind_cases.validate_xmind_file(xmind), [])
+            self.assertEqual(
+                case_baseline.extract_xmind_folded_state(xmind).folded_keys,
+                {
+                    ("main", "case", "TC-ZC-001"),
+                    ("main", "case", "TC-ZC-002"),
+                    ("main", "case", "TC-ZC-004"),
+                    ("main", "case", "TC-ZC-005"),
+                },
+            )
+
+    def test_render_xmind_cases_cli_force_preserves_view_state_and_supports_reset(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            baseline = root / "ir.json"
+            xmind = root / "custom.xmind"
+
+            ir = XMindTaskCheckboxTests._multi_branch_ir()
+            custom_folded = {
+                ("main", "module", "风控模块"),
+                ("main", "case", "TC-ZC-002"),
+                ("main", "field", "TC-ZC-001", "预期结果"),
+            }
+            xmind.write_bytes(
+                build_xmind_bytes(
+                    ir,
+                    sheet_name="自定义画布",
+                    case_task_statuses={"TC-ZC-001": "done"},
+                    folded_keys=custom_folded,
+                )
+            )
+
+            updated_ir = deepcopy(ir)
+            updated_ir["cases"][0]["title"] = "更新后的标题"
+            extra = deepcopy(updated_ir["cases"][-1])
+            extra["id"] = "TC-ZC-005"
+            extra["title"] = "新增用例"
+            updated_ir["cases"].append(extra)
+            updated_ir["traceability"][0]["case_ids"].append("TC-ZC-005")
+            baseline.write_text(
+                json.dumps(updated_ir, ensure_ascii=False), encoding="utf-8"
+            )
+
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                code = render_xmind_cases.main(
+                    [
+                        "--baseline", str(baseline),
+                        "--output", str(xmind),
+                        "--sheet-name", "自定义画布",
+                        "--force",
+                    ]
+                )
+            self.assertEqual(code, 0)
+            self.assertEqual(
+                validate_xmind_cases.validate_xmind_file(xmind, sheet_name="自定义画布"),
+                [],
+            )
+            by_id, _ = case_baseline.extract_xmind_case_task_statuses(
+                xmind, sheet_name="自定义画布"
+            )
+            self.assertEqual(by_id["TC-ZC-001"], "done")
+            self.assertEqual(by_id["TC-ZC-005"], "todo")
+            self.assertEqual(
+                case_baseline.extract_xmind_folded_state(
+                    xmind, sheet_name="自定义画布"
+                ).folded_keys,
+                custom_folded | {("main", "case", "TC-ZC-005")},
+            )
+
+            # --reset-xmind-state resets both statuses and folds on custom sheet.
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                code = render_xmind_cases.main(
+                    [
+                        "--baseline", str(baseline),
+                        "--output", str(xmind),
+                        "--sheet-name", "自定义画布",
+                        "--force",
+                        "--reset-xmind-state",
+                    ]
+                )
+            self.assertEqual(code, 0)
+            reset_by_id, _ = case_baseline.extract_xmind_case_task_statuses(
+                xmind, sheet_name="自定义画布"
+            )
+            self.assertTrue(all(status == "todo" for status in reset_by_id.values()))
+            self.assertEqual(
+                case_baseline.extract_xmind_folded_state(
+                    xmind, sheet_name="自定义画布"
+                ).folded_keys,
+                {("main", "case", case["id"]) for case in updated_ir["cases"]},
+            )
+
+            # Corrupted existing file degrades gracefully with a stderr warning.
+            xmind.write_bytes(b"corrupted")
+            stderr = io.StringIO()
+            with redirect_stdout(io.StringIO()), redirect_stderr(stderr):
+                code = render_xmind_cases.main(
+                    [
+                        "--baseline", str(baseline),
+                        "--output", str(xmind),
+                        "--sheet-name", "自定义画布",
+                        "--force",
+                    ]
+                )
+            self.assertEqual(code, 0)
+            self.assertIn("无法读取视图状态", stderr.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()
