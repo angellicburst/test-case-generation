@@ -15,7 +15,11 @@ from case_baseline import (
 )
 from render_excel_cases import build_workbook_from_ir, save_workbook_atomic
 from render_markdown_cases import render_markdown
-from render_xmind_cases import build_xmind_bytes, save_xmind_atomic
+from render_xmind_cases import (
+    build_xmind_bytes,
+    resolve_preserved_xmind_view_state,
+    save_xmind_atomic,
+)
 from validate_traceability_bundle import summarize, validate_bundle
 from validation_utils import (
     commit_files_atomic,
@@ -57,12 +61,19 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--force", action="store_true", help="输出文件已存在且经用户确认覆盖后使用"
     )
+    parser.add_argument(
+        "--reset-xmind-state",
+        action="store_true",
+        help="覆盖既有 .xmind 时清空勾选进度并恢复默认折叠状态（仅可与 --xmind 一起使用）",
+    )
     args = parser.parse_args(argv)
 
     if args.markdown is None and args.excel is None and args.xmind is None:
         parser.error("--markdown、--excel 与 --xmind 至少指定一个。")
     if args.id_prefix is not None and not args.assign_ids:
         parser.error("--id-prefix 仅可与 --assign-ids 一起使用。")
+    if args.reset_xmind_state and args.xmind is None:
+        parser.error("--reset-xmind-state 仅可与 --xmind 一起使用。")
 
     baseline_path = Path(args.baseline).expanduser().resolve()
     markdown_path = Path(args.markdown).expanduser().resolve() if args.markdown else None
@@ -125,8 +136,28 @@ def main(argv: list[str] | None = None) -> int:
             staged.append((excel_path, temp))
             staged_excel = temp
         if xmind_path is not None:
+            preserved_task_statuses: dict[str, str] | None = None
+            preserved_folded_keys: set[tuple[str, ...]] | None = None
+            if xmind_path.is_file() and not args.reset_xmind_state:
+                preserved_task_statuses, preserved_folded_keys, view_warning = (
+                    resolve_preserved_xmind_view_state(
+                        xmind_path,
+                        ir,
+                        sheet_name=sheet_name,
+                    )
+                )
+                if view_warning:
+                    warnings.append(view_warning)
             temp = sibling_temp_path(xmind_path)
-            save_xmind_atomic(build_xmind_bytes(ir, sheet_name=sheet_name), temp)
+            save_xmind_atomic(
+                build_xmind_bytes(
+                    ir,
+                    sheet_name=sheet_name,
+                    case_task_statuses=preserved_task_statuses,
+                    folded_keys=preserved_folded_keys,
+                ),
+                temp,
+            )
             staged.append((xmind_path, temp))
             staged_xmind = temp
     except (OSError, RuntimeError, ValueError) as exc:

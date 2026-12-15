@@ -20,9 +20,15 @@ from pathlib import Path
 from typing import Any
 
 from case_baseline import (
+    XMIND_BRANCH_FOLDED,
     XMIND_DATA_STRUCTURE_VERSION,
     XMIND_LAYOUT_ENGINE_VERSION,
+    XMIND_TASK_ALLOWED_STATUSES,
+    XMIND_TASK_EXTENSION_PROVIDER,
+    XMIND_TASK_STATUS_DONE,
+    XMIND_TASK_STATUS_TODO,
     canonical_tree_order,
+    extract_xmind_view_state,
     format_xmind_root_labels,
     load_baseline_raw,
     normalize_baseline,
@@ -70,6 +76,120 @@ def _deterministic_id(*parts: str | int) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:26]
 
 
+def default_xmind_folded_keys(ir: dict[str, Any]) -> set[tuple[str, ...]]:
+    """Return the default folded topic keys (all main-sheet case nodes)."""
+    return {
+        ("main", "case", str(case["id"]))
+        for case in ir.get("cases") or []
+        if isinstance(case, dict) and case.get("id")
+    }
+
+
+def resolve_preserved_xmind_view_state(
+    xmind_path: Path,
+    ir: dict[str, Any],
+    *,
+    sheet_name: str,
+    allow_unassigned_title_match: bool = False,
+    renumber_mapping: dict[str, str] | None = None,
+) -> tuple[dict[str, str] | None, set[tuple[str, ...]] | None, str | None]:
+    """Resolve preserved checkbox and fold states when updating an existing XMind file."""
+    if not xmind_path.is_file():
+        return None, None, None
+
+    view_state = extract_xmind_view_state(xmind_path, sheet_name=sheet_name)
+    if not view_state.readable:
+        return (
+            None,
+            None,
+            f"既有 XMind 文件无法读取视图状态，本次将按默认勾选与折叠状态生成: {xmind_path}",
+        )
+
+    existing_by_id = view_state.task_statuses_by_id
+    existing_by_unassigned_title = view_state.task_statuses_by_unassigned_title
+    folded_state = view_state.folded_state
+    if renumber_mapping:
+        remapped_by_id = {
+            new_id: existing_by_id[old_id]
+            for old_id, new_id in renumber_mapping.items()
+            if old_id in existing_by_id
+        }
+    else:
+        remapped_by_id = dict(existing_by_id)
+
+    preserved_task_statuses: dict[str, str] = {}
+    for case in ir["cases"]:
+        case_id = case["id"]
+        if case_id in remapped_by_id:
+            preserved_task_statuses[case_id] = remapped_by_id[case_id]
+        elif (
+            allow_unassigned_title_match
+            and case["title"] in existing_by_unassigned_title
+        ):
+            preserved_task_statuses[case_id] = existing_by_unassigned_title[
+                case["title"]
+            ]
+
+    preserved_folded_keys: set[tuple[str, ...]] = {
+        key
+        for key in folded_state.folded_keys
+        if not (len(key) >= 2 and key[0] == "main" and key[1] in ("case", "field"))
+    }
+    if renumber_mapping:
+        remapped_known_ids = {
+            new_id
+            for old_id, new_id in renumber_mapping.items()
+            if old_id in folded_state.known_case_ids
+        }
+        remapped_folded_case_ids = {
+            new_id
+            for old_id, new_id in renumber_mapping.items()
+            if ("main", "case", old_id) in folded_state.folded_keys
+        }
+        remapped_folded_fields_by_id: dict[str, set[str]] = {}
+        for key in folded_state.folded_keys:
+            if len(key) == 4 and key[0] == "main" and key[1] == "field":
+                old_id, field_label = key[2], key[3]
+                if old_id in renumber_mapping:
+                    remapped_folded_fields_by_id.setdefault(
+                        renumber_mapping[old_id], set()
+                    ).add(field_label)
+    else:
+        remapped_known_ids = set(folded_state.known_case_ids)
+        remapped_folded_case_ids = {
+            key[2]
+            for key in folded_state.folded_keys
+            if len(key) == 3 and key[0] == "main" and key[1] == "case"
+        }
+        remapped_folded_fields_by_id = {}
+        for key in folded_state.folded_keys:
+            if len(key) == 4 and key[0] == "main" and key[1] == "field":
+                remapped_folded_fields_by_id.setdefault(key[2], set()).add(key[3])
+
+    for case in ir["cases"]:
+        case_id = case["id"]
+        case_title = case["title"]
+        if case_id in remapped_known_ids:
+            if case_id in remapped_folded_case_ids:
+                preserved_folded_keys.add(("main", "case", case_id))
+            for field_label in remapped_folded_fields_by_id.get(case_id, ()):
+                preserved_folded_keys.add(("main", "field", case_id, field_label))
+        elif (
+            allow_unassigned_title_match
+            and case_title in folded_state.known_unassigned_titles
+        ):
+            if case_title in folded_state.folded_unassigned_cases:
+                preserved_folded_keys.add(("main", "case", case_id))
+            for unassigned_title, field_label in folded_state.folded_unassigned_fields:
+                if unassigned_title == case_title:
+                    preserved_folded_keys.add(("main", "field", case_id, field_label))
+        else:
+            # Brand-new case not present in the existing XMind archive defaults to folded.
+            preserved_folded_keys.add(("main", "case", case_id))
+
+    return preserved_task_statuses, preserved_folded_keys, None
+
+
 def _make_topic(
     topic_id: str,
     title: str,
@@ -77,6 +197,8 @@ def _make_topic(
     structure_class: str | None = None,
     labels: list[str] | None = None,
     notes: str | None = None,
+    folded: bool = False,
+    task_status: str | None = None,
     children: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Build a topic node with a fixed key order (root and children alike)."""
@@ -87,9 +209,36 @@ def _make_topic(
         topic["labels"] = labels
     if notes:
         topic["notes"] = {"plain": {"content": notes}}
+    if folded and children:
+        topic["branch"] = XMIND_BRANCH_FOLDED
+    if task_status is not None:
+        if task_status not in XMIND_TASK_ALLOWED_STATUSES:
+            raise ValueError(f"非法 XMind 任务状态: {task_status!r}")
+        topic["extensions"] = [
+            {
+                "provider": XMIND_TASK_EXTENSION_PROVIDER,
+                "content": {"status": task_status},
+            }
+        ]
     if children:
         topic["children"] = {"attached": children}
     return topic
+
+
+def _resolve_task_status(
+    case_id: str, case_task_statuses: dict[str, str] | None
+) -> str:
+    if not case_task_statuses:
+        return XMIND_TASK_STATUS_TODO
+    return case_task_statuses.get(case_id, XMIND_TASK_STATUS_TODO)
+
+
+def _rollup_task_status(child_statuses: list[str]) -> str:
+    if child_statuses and all(
+        status == XMIND_TASK_STATUS_DONE for status in child_statuses
+    ):
+        return XMIND_TASK_STATUS_DONE
+    return XMIND_TASK_STATUS_TODO
 
 
 def _format_root_notes(coverage: str, notes: str) -> str:
@@ -114,7 +263,11 @@ def _build_case_topic(
     case: dict[str, Any],
     trace_order: dict[str, int],
     default_order: int,
+    *,
+    task_status: str = XMIND_TASK_STATUS_TODO,
+    folded_keys: set[tuple[str, ...]] | None = None,
 ) -> dict[str, Any]:
+    folded = folded_keys or set()
     sorted_refs = sorted(
         case["traceability_refs"],
         key=lambda ref: trace_order.get(ref, default_order),
@@ -146,6 +299,7 @@ def _build_case_topic(
             _make_topic(
                 _deterministic_id("cases", "case", case["id"], "field", label),
                 label,
+                folded=("main", "field", case["id"], label) in folded,
                 children=item_topics,
             )
         )
@@ -154,6 +308,8 @@ def _build_case_topic(
         _deterministic_id("cases", "case", case["id"]),
         f"{case['id']} {case['title']}",
         labels=labels,
+        folded=("main", "case", case["id"]) in folded,
+        task_status=task_status,
         children=field_topics,
     )
 
@@ -164,7 +320,10 @@ def _build_cases_sheet(
     traceability: list[dict[str, Any]],
     resolved_sheet: str,
     pending_count: int = 0,
+    case_task_statuses: dict[str, str] | None = None,
+    folded_keys: set[tuple[str, ...]] | None = None,
 ) -> dict[str, Any]:
+    folded = folded_keys or set()
     trace_order = {entry["id"]: index for index, entry in enumerate(traceability)}
     default_order = len(trace_order)
 
@@ -175,15 +334,29 @@ def _build_cases_sheet(
         tree.setdefault(module_key, {}).setdefault(group_key, []).append(case)
 
     module_topics: list[dict[str, Any]] = []
+    module_statuses: list[str] = []
     for module_index, (module, groups) in enumerate(tree.items(), start=1):
         attached: list[dict[str, Any]] = []
+        module_child_statuses: list[str] = []
         for group_index, group_name in enumerate(
             [name for name in groups if name], start=1
         ):
-            case_topics = [
-                _build_case_topic(case, trace_order, default_order)
-                for case in groups[group_name]
-            ]
+            case_topics: list[dict[str, Any]] = []
+            group_case_statuses: list[str] = []
+            for case in groups[group_name]:
+                status = _resolve_task_status(case["id"], case_task_statuses)
+                group_case_statuses.append(status)
+                case_topics.append(
+                    _build_case_topic(
+                        case,
+                        trace_order,
+                        default_order,
+                        task_status=status,
+                        folded_keys=folded,
+                    )
+                )
+            group_status = _rollup_task_status(group_case_statuses)
+            module_child_statuses.append(group_status)
             attached.append(
                 _make_topic(
                     _deterministic_id(
@@ -195,17 +368,31 @@ def _build_cases_sheet(
                         group_name,
                     ),
                     group_name,
+                    folded=("main", "group", module, group_name) in folded,
+                    task_status=group_status,
                     children=case_topics,
                 )
             )
-        attached.extend(
-            _build_case_topic(case, trace_order, default_order)
-            for case in groups.get("", [])
-        )
+        for case in groups.get("", []):
+            status = _resolve_task_status(case["id"], case_task_statuses)
+            module_child_statuses.append(status)
+            attached.append(
+                _build_case_topic(
+                    case,
+                    trace_order,
+                    default_order,
+                    task_status=status,
+                    folded_keys=folded,
+                )
+            )
+        module_status = _rollup_task_status(module_child_statuses)
+        module_statuses.append(module_status)
         module_topics.append(
             _make_topic(
                 _deterministic_id("cases", "module", module_index, module),
                 module,
+                folded=("main", "module", module) in folded,
+                task_status=module_status,
                 children=attached,
             )
         )
@@ -219,6 +406,8 @@ def _build_cases_sheet(
         structure_class=XMIND_STRUCTURE_RIGHT,
         labels=format_xmind_root_labels(cases, pending_count),
         notes=_format_root_notes(meta.get("coverage", ""), meta.get("notes", "")),
+        folded=("main", "root") in folded,
+        task_status=_rollup_task_status(module_statuses),
         children=module_topics,
     )
     return {
@@ -229,7 +418,12 @@ def _build_cases_sheet(
     }
 
 
-def _build_traceability_sheet(covered_entries: list[dict[str, Any]]) -> dict[str, Any]:
+def _build_traceability_sheet(
+    covered_entries: list[dict[str, Any]],
+    *,
+    folded_keys: set[tuple[str, ...]] | None = None,
+) -> dict[str, Any]:
+    folded = folded_keys or set()
     if any(entry.get("status") != "已覆盖" for entry in covered_entries):
         raise ValueError("需求追溯画布只能包含状态为“已覆盖”的追溯条目。")
     entry_topics = []
@@ -256,6 +450,7 @@ def _build_traceability_sheet(covered_entries: list[dict[str, Any]]) -> dict[str
                 _deterministic_id("trace", "entry", trace_id),
                 trace_id,
                 labels=["已覆盖"],
+                folded=("trace", "entry", trace_id) in folded,
                 children=fields,
             )
         )
@@ -268,12 +463,18 @@ def _build_traceability_sheet(covered_entries: list[dict[str, Any]]) -> dict[str
             "需求追溯表",
             structure_class=XMIND_STRUCTURE_RIGHT,
             labels=[f"已覆盖: {len(covered_entries)} 条"],
+            folded=("trace", "root") in folded,
             children=entry_topics,
         ),
     }
 
 
-def _build_pending_sheet(pending_entries: list[dict[str, Any]]) -> dict[str, Any]:
+def _build_pending_sheet(
+    pending_entries: list[dict[str, Any]],
+    *,
+    folded_keys: set[tuple[str, ...]] | None = None,
+) -> dict[str, Any]:
+    folded = folded_keys or set()
     if not pending_entries:
         raise ValueError("待确认项画布不能为空。")
     if any(entry.get("status") != "待确认" for entry in pending_entries):
@@ -293,6 +494,7 @@ def _build_pending_sheet(pending_entries: list[dict[str, Any]]) -> dict[str, Any
                 _deterministic_id("pending", "entry", trace_id),
                 trace_id,
                 labels=["待确认"],
+                folded=("pending", "entry", trace_id) in folded,
                 children=fields,
             )
         )
@@ -305,6 +507,7 @@ def _build_pending_sheet(pending_entries: list[dict[str, Any]]) -> dict[str, Any
             "待确认项清单",
             structure_class=XMIND_STRUCTURE_RIGHT,
             labels=[f"待确认: {len(pending_entries)} 条"],
+            folded=("pending", "root") in folded,
             children=entry_topics,
         ),
     }
@@ -317,6 +520,9 @@ def _json_bytes(payload: Any) -> bytes:
 def build_xmind_files(
     ir: dict[str, Any],
     sheet_name: str | None = None,
+    *,
+    case_task_statuses: dict[str, str] | None = None,
+    folded_keys: set[tuple[str, ...]] | frozenset[tuple[str, ...]] | None = None,
 ) -> dict[str, bytes]:
     """Build the ordered ``.xmind`` archive entries for ``ir``."""
     errors = validate_baseline(ir)
@@ -329,6 +535,33 @@ def build_xmind_files(
     sheet_errors = validate_sheet_name(resolved_sheet, label="主画布名")
     if sheet_errors:
         raise ValueError("\n".join(sheet_errors))
+
+    normalized_task_statuses: dict[str, str] | None = None
+    if case_task_statuses is not None:
+        if not isinstance(case_task_statuses, dict):
+            raise ValueError("case_task_statuses 必须为字典。")
+        normalized_task_statuses = {}
+        for case_id, status in case_task_statuses.items():
+            if not isinstance(status, str) or status not in XMIND_TASK_ALLOWED_STATUSES:
+                raise ValueError(
+                    f"用例 {case_id} 的 XMind 任务状态非法: {status!r}（仅允许 todo 或 done）。"
+                )
+            normalized_task_statuses[str(case_id)] = status
+
+    if folded_keys is None:
+        effective_folded_keys = default_xmind_folded_keys(payload)
+    else:
+        if not isinstance(folded_keys, (set, frozenset)):
+            raise ValueError("folded_keys 必须为集合（set 或 frozenset）。")
+        effective_folded_keys = set()
+        for key in folded_keys:
+            if (
+                not isinstance(key, tuple)
+                or not key
+                or any(not isinstance(part, str) for part in key)
+            ):
+                raise ValueError(f"非法 XMind 折叠节点键: {key!r}")
+            effective_folded_keys.add(key)
 
     covered_entries = [
         entry for entry in payload["traceability"] if entry.get("status") == "已覆盖"
@@ -344,11 +577,21 @@ def build_xmind_files(
             payload["traceability"],
             resolved_sheet,
             len(pending_entries),
+            case_task_statuses=normalized_task_statuses,
+            folded_keys=effective_folded_keys,
         ),
-        _build_traceability_sheet(covered_entries),
+        _build_traceability_sheet(
+            covered_entries,
+            folded_keys=effective_folded_keys,
+        ),
     ]
     if pending_entries:
-        content_sheets.append(_build_pending_sheet(pending_entries))
+        content_sheets.append(
+            _build_pending_sheet(
+                pending_entries,
+                folded_keys=effective_folded_keys,
+            )
+        )
 
     metadata = {
         "dataStructureVersion": XMIND_DATA_STRUCTURE_VERSION,
@@ -376,9 +619,22 @@ def _pack_xmind_entries(entries: dict[str, bytes]) -> bytes:
     return buffer.getvalue()
 
 
-def build_xmind_bytes(ir: dict[str, Any], sheet_name: str | None = None) -> bytes:
+def build_xmind_bytes(
+    ir: dict[str, Any],
+    sheet_name: str | None = None,
+    *,
+    case_task_statuses: dict[str, str] | None = None,
+    folded_keys: set[tuple[str, ...]] | frozenset[tuple[str, ...]] | None = None,
+) -> bytes:
     """Return the complete deterministic ``.xmind`` bytes for ``ir``."""
-    return _pack_xmind_entries(build_xmind_files(ir, sheet_name=sheet_name))
+    return _pack_xmind_entries(
+        build_xmind_files(
+            ir,
+            sheet_name=sheet_name,
+            case_task_statuses=case_task_statuses,
+            folded_keys=folded_keys,
+        )
+    )
 
 
 def save_xmind_atomic(xmind_files_or_bytes: dict[str, bytes] | bytes, path: Path) -> None:
@@ -421,6 +677,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--output", required=True, help="输出 .xmind 文件路径")
     parser.add_argument("--sheet-name", default=None, help="主画布名称")
     parser.add_argument("--force", action="store_true", help="输出文件已存在时确认覆盖")
+    parser.add_argument(
+        "--reset-xmind-state",
+        action="store_true",
+        help="覆盖既有 .xmind 时清空勾选进度并恢复默认折叠状态",
+    )
     args = parser.parse_args(argv)
 
     output_path = Path(args.output).expanduser().resolve()
@@ -442,15 +703,30 @@ def main(argv: list[str] | None = None) -> int:
         if errors:
             print("\n".join(errors), file=sys.stderr)
             return 1
-        for warning in warnings:
-            print(f"提示：{warning}", file=sys.stderr)
 
         resolved_sheet = (
             str(args.sheet_name).strip() if args.sheet_name else ""
         ) or ir["meta"]["sheet_name"]
 
         output_path.parent.mkdir(parents=True, exist_ok=True)
-        xmind_bytes = build_xmind_bytes(ir, sheet_name=resolved_sheet)
+        preserved_task_statuses: dict[str, str] | None = None
+        preserved_folded_keys: set[tuple[str, ...]] | None = None
+        if output_path.is_file() and not args.reset_xmind_state:
+            preserved_task_statuses, preserved_folded_keys, view_warning = (
+                resolve_preserved_xmind_view_state(
+                    output_path,
+                    ir,
+                    sheet_name=resolved_sheet,
+                )
+            )
+            if view_warning:
+                warnings.append(view_warning)
+        xmind_bytes = build_xmind_bytes(
+            ir,
+            sheet_name=resolved_sheet,
+            case_task_statuses=preserved_task_statuses,
+            folded_keys=preserved_folded_keys,
+        )
         temp = sibling_temp_path(output_path)
         save_xmind_atomic(xmind_bytes, temp)
         xmind_errors = validate_xmind_file(temp, sheet_name=resolved_sheet)
@@ -472,6 +748,8 @@ def main(argv: list[str] | None = None) -> int:
             except OSError:
                 pass
 
+    for warning in warnings:
+        print(f"提示：{warning}", file=sys.stderr)
     print(f"成功生成 XMind 测试用例: {output_path}")
     return 0
 

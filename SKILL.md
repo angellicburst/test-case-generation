@@ -92,7 +92,7 @@ description: >
 
 ```bash
 # 主路径：渲染校验 → 只读抽查 → 收敛清理
-python "{技能根目录}/scripts/render_cases.py" --baseline "<ir.json>" [--markdown "<输出.md>"] [--excel "<输出.xlsx>"] [--xmind "<输出.xmind>"] [--assign-ids] [--id-prefix ...] [--force]
+python "{技能根目录}/scripts/render_cases.py" --baseline "<ir.json>" [--markdown "<输出.md>"] [--excel "<输出.xlsx>"] [--xmind "<输出.xmind>"] [--assign-ids] [--id-prefix ...] [--force] [--reset-xmind-state]
 python "{技能根目录}/scripts/case_baseline.py" inspect [--markdown "<文件.md>"] [--excel "<文件.xlsx>"] [--xmind "<文件.xmind>"] [--baseline "<ir.json>"] [--sheet-name "测试用例"] [--merged] [--list] [--ids ID1,ID2] [--trace-ids T1,T2] [--search "关键词"] [--placeholders]
 python "{技能根目录}/scripts/case_baseline.py" cleanup --baseline "<ir.json>"
 
@@ -105,7 +105,11 @@ python "{技能根目录}/scripts/case_baseline.py" assign-ids|renumber --baseli
 python "{技能根目录}/scripts/sync_artifacts.py" --from-markdown "<文件.md>"|--from-excel "<文件.xlsx>"|--from-xmind "<文件.xmind>" [--markdown "<文件.md>"] [--excel "<文件.xlsx>"] [--xmind "<文件.xmind>"] [--sheet-name "测试用例"] [--assign-ids] [--id-prefix ...] [--renumber] [--update-meta]
 ```
 
-分步渲染或单格式维护后可按[格式索引](#格式索引)运行对应纯只读 `validate_*.py` 或 `validate_traceability_bundle.py [--coverage-only]`（参数详情见各脚本 `--help`）。`render_cases.py --assign-ids` 仅在本次渲染分配 ID、不回写临时 IR；需固化回保留中的 IR 时先执行 `case_baseline.py assign-ids`。`export` 导出的 `meta.title` 与 `case_ids` 均为派生字段，保留即可（勿在调默认 `check` 前删 `case_ids`）；修改 `release_date` 或 `requirement_name` 时须同步更新或删除 `meta.title`。`sync_artifacts.py --update-meta` 仅在确认以主源覆盖既有目标元数据后显式传入。
+- 分步渲染或单格式维护后，按[格式索引](#格式索引)运行对应纯只读 `validate_*.py` 或 `validate_traceability_bundle.py [--coverage-only]`（参数详情见各脚本 `--help`）。
+- `render_cases.py --assign-ids` 仅在本次渲染分配 ID、不回写临时 IR；需固化回保留中的 IR 时先执行 `case_baseline.py assign-ids`。
+- `render_cases.py --xmind ... --force` 覆盖既有 `.xmind` 时默认保留复选框勾选进度与折叠状态；需清空进度并恢复默认折叠时追加 `--reset-xmind-state`。
+- `export` 导出的 `meta.title` 与 `case_ids` 均为派生字段，保留即可（勿在调默认 `check` 前删 `case_ids`）；修改 `release_date` 或 `requirement_name` 时须同步更新或删除 `meta.title`。
+- `sync_artifacts.py --update-meta` 仅在确认以主源覆盖既有目标元数据后显式传入。
 
 ## 格式索引
 

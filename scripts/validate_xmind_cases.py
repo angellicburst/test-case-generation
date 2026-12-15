@@ -17,9 +17,15 @@ from typing import Any
 
 from case_baseline import (
     XMIND_ALLOWED_ENTRIES,
+    XMIND_BRANCH_FOLDED,
     XMIND_DATA_STRUCTURE_VERSION,
     XMIND_LAYOUT_ENGINE_VERSION,
     XMIND_MAX_TOPIC_DEPTH,
+    XMIND_TASK_ALLOWED_STATUSES,
+    XMIND_TASK_EXTENSION_PROVIDER,
+    XMIND_TASK_STATUS_DONE,
+    XMIND_TASK_STATUS_TODO,
+    _looks_like_case_node,
     _parse_xmind_from_content,
     _topic_attached_children,
     describe_ir_differences,
@@ -239,7 +245,22 @@ def _validate_topics_integrity(sheets: list[Any], errors: list[str]) -> None:
         title = topic.get("title")
         if not isinstance(title, str) or not title.strip():
             errors.append(f"{context}的 title 必须为非空字符串。")
-        for child in _topic_attached_children(topic, context, errors):
+        children_error_start = len(errors)
+        attached = _topic_attached_children(topic, context, errors)
+        if "branch" in topic:
+            branch_value = topic.get("branch")
+            if branch_value != XMIND_BRANCH_FOLDED:
+                errors.append(
+                    f'{context}的 branch 字段仅允许 "{XMIND_BRANCH_FOLDED}"，'
+                    f"实际为 {branch_value!r}。"
+                    "（可使用 sync_artifacts.py --from-xmind 规范化）"
+                )
+            elif not attached and len(errors) == children_error_start:
+                errors.append(
+                    f"{context}没有子主题，不得设置折叠状态。"
+                    "（可使用 sync_artifacts.py --from-xmind 规范化）"
+                )
+        for child in attached:
             walk(child, f"{context}的子主题", depth + 1)
 
     for index, sheet in enumerate(sheets, start=1):
@@ -248,6 +269,244 @@ def _validate_topics_integrity(sheets: list[Any], errors: list[str]) -> None:
         register(sheet.get("id"), f"第 {index} 个画布")
         if "rootTopic" in sheet:
             walk(sheet.get("rootTopic"), f"第 {index} 个画布的根主题", 1)
+
+
+def _expected_task_rollup(statuses: list[str]) -> str:
+    if statuses and all(status == XMIND_TASK_STATUS_DONE for status in statuses):
+        return XMIND_TASK_STATUS_DONE
+    return XMIND_TASK_STATUS_TODO
+
+
+def _read_strict_task_extension(
+    topic: dict[str, Any],
+    context: str,
+    errors: list[str],
+    *,
+    required: bool,
+) -> str | None:
+    raw_extensions = topic.get("extensions")
+    if raw_extensions is None:
+        if required:
+            errors.append(
+                f"{context}缺少原生待办复选框扩展 {XMIND_TASK_EXTENSION_PROVIDER}。"
+                "（可使用 sync_artifacts.py --from-xmind 或 render_cases.py 重新生成规范归档）"
+            )
+        return None
+    if not isinstance(raw_extensions, list):
+        errors.append(
+            f"{context}的 extensions 必须为数组。"
+            "（可使用 sync_artifacts.py --from-xmind 规范化）"
+        )
+        return None
+
+    task_entries: list[dict[str, Any]] = []
+    for entry in raw_extensions:
+        if not isinstance(entry, dict):
+            errors.append(
+                f"{context}的 extensions 项必须为对象。"
+                "（可使用 sync_artifacts.py --from-xmind 规范化）"
+            )
+            continue
+        if entry.get("provider") == XMIND_TASK_EXTENSION_PROVIDER:
+            task_entries.append(entry)
+
+    if not required:
+        if task_entries:
+            errors.append(
+                f"{context}不得包含原生待办复选框扩展 {XMIND_TASK_EXTENSION_PROVIDER}。"
+                "（可使用 sync_artifacts.py --from-xmind 规范化）"
+            )
+        return None
+
+    if not task_entries:
+        errors.append(
+            f"{context}缺少原生待办复选框扩展 {XMIND_TASK_EXTENSION_PROVIDER}。"
+            "（可使用 sync_artifacts.py --from-xmind 或 render_cases.py 重新生成规范归档）"
+        )
+        return None
+    if len(task_entries) > 1:
+        errors.append(
+            f"{context}包含重复的 {XMIND_TASK_EXTENSION_PROVIDER} 扩展。"
+            "（可使用 sync_artifacts.py --from-xmind 规范化）"
+        )
+        return None
+
+    entry = task_entries[0]
+    extra_entry = set(entry) - {"provider", "content"}
+    if extra_entry:
+        errors.append(
+            f"{context}的 {XMIND_TASK_EXTENSION_PROVIDER} 扩展仅允许 provider 与 content，"
+            f"发现多余键: {'、'.join(sorted(extra_entry))}。"
+            "（可使用 sync_artifacts.py --from-xmind 规范化）"
+        )
+    content = entry.get("content")
+    if not isinstance(content, dict):
+        errors.append(
+            f"{context}的 {XMIND_TASK_EXTENSION_PROVIDER} 扩展 content 必须为对象。"
+            "（可使用 sync_artifacts.py --from-xmind 规范化）"
+        )
+        return None
+    extra_content = set(content) - {"status"}
+    if extra_content:
+        errors.append(
+            f"{context}的 {XMIND_TASK_EXTENSION_PROVIDER} 扩展 content 仅允许 status，"
+            f"发现多余键: {'、'.join(sorted(extra_content))}。"
+            "（可使用 sync_artifacts.py --from-xmind 规范化）"
+        )
+    status = content.get("status")
+    if not isinstance(status, str) or status not in XMIND_TASK_ALLOWED_STATUSES:
+        errors.append(
+            f'{context}的 {XMIND_TASK_EXTENSION_PROVIDER} 任务状态必须为 "todo" 或 "done"。'
+            "（可使用 sync_artifacts.py --from-xmind 规范化）"
+        )
+        return None
+    return status
+
+
+def _validate_no_task_extension_subtree(
+    topic: Any,
+    context: str,
+    errors: list[str],
+    depth: int = 1,
+) -> None:
+    if depth > XMIND_MAX_TOPIC_DEPTH or not isinstance(topic, dict):
+        return
+    _read_strict_task_extension(topic, context, errors, required=False)
+    for child in _topic_attached_children(topic, "", []):
+        child_label = str(child.get("title") or "").strip() or "未命名子主题"
+        _validate_no_task_extension_subtree(
+            child, f"{context}的子主题“{child_label}”", errors, depth + 1
+        )
+
+
+def _validate_task_extensions(
+    sheets: list[Any], sheet_name: str, errors: list[str]
+) -> None:
+    for sheet in sheets:
+        if not isinstance(sheet, dict):
+            continue
+        title = str(sheet.get("title") or "").strip()
+        root_topic = sheet.get("rootTopic")
+        if not isinstance(root_topic, dict):
+            continue
+        if title != sheet_name:
+            sheet_label = title or "未命名画布"
+            _validate_no_task_extension_subtree(
+                root_topic, f"“{sheet_label}”画布根主题", errors
+            )
+            continue
+
+        root_status = _read_strict_task_extension(
+            root_topic, "主画布根主题", errors, required=True
+        )
+        module_statuses: list[str] = []
+        modules_complete = True
+        for module_topic in _topic_attached_children(root_topic, "", []):
+            module_label = str(module_topic.get("title") or "").strip() or "未命名模块"
+            module_status = _read_strict_task_extension(
+                module_topic, f"模块“{module_label}”", errors, required=True
+            )
+            if module_status is None:
+                modules_complete = False
+            else:
+                module_statuses.append(module_status)
+
+            module_child_statuses: list[str] = []
+            module_children_complete = True
+            for node in _topic_attached_children(module_topic, "", []):
+                node_label = str(node.get("title") or "").strip() or "未命名节点"
+                labels = node.get("labels")
+                if isinstance(labels, list) and labels:
+                    case_status = _read_strict_task_extension(
+                        node, f"用例“{node_label}”", errors, required=True
+                    )
+                    if case_status is None:
+                        module_children_complete = False
+                    else:
+                        module_child_statuses.append(case_status)
+                    for field_topic in _topic_attached_children(node, "", []):
+                        field_label = (
+                            str(field_topic.get("title") or "").strip() or "未命名字段"
+                        )
+                        _validate_no_task_extension_subtree(
+                            field_topic,
+                            f"用例“{node_label}”的字段“{field_label}”",
+                            errors,
+                        )
+                elif _looks_like_case_node(node):
+                    module_children_complete = False
+                else:
+                    group_status = _read_strict_task_extension(
+                        node, f"子模块“{node_label}”", errors, required=True
+                    )
+                    if group_status is None:
+                        module_children_complete = False
+                    else:
+                        module_child_statuses.append(group_status)
+
+                    group_case_statuses: list[str] = []
+                    group_cases_complete = True
+                    for case_topic in _topic_attached_children(node, "", []):
+                        case_labels = case_topic.get("labels")
+                        if not (isinstance(case_labels, list) and case_labels):
+                            group_cases_complete = False
+                            continue
+                        case_label = (
+                            str(case_topic.get("title") or "").strip() or "未命名用例"
+                        )
+                        case_status = _read_strict_task_extension(
+                            case_topic, f"用例“{case_label}”", errors, required=True
+                        )
+                        if case_status is None:
+                            group_cases_complete = False
+                        else:
+                            group_case_statuses.append(case_status)
+                        for field_topic in _topic_attached_children(
+                            case_topic, "", []
+                        ):
+                            field_label = (
+                                str(field_topic.get("title") or "").strip()
+                                or "未命名字段"
+                            )
+                            _validate_no_task_extension_subtree(
+                                field_topic,
+                                f"用例“{case_label}”的字段“{field_label}”",
+                                errors,
+                            )
+                    if (
+                        group_status is not None
+                        and group_cases_complete
+                        and group_case_statuses
+                    ):
+                        expected_group = _expected_task_rollup(group_case_statuses)
+                        if group_status != expected_group:
+                            errors.append(
+                                f'子模块“{node_label}”的任务汇总状态应为 "{expected_group}"，'
+                                f'实际为 "{group_status}"。'
+                                "（可使用 sync_artifacts.py --from-xmind 刷新规范归档）"
+                            )
+
+            if (
+                module_status is not None
+                and module_children_complete
+                and module_child_statuses
+            ):
+                expected_module = _expected_task_rollup(module_child_statuses)
+                if module_status != expected_module:
+                    errors.append(
+                        f'模块“{module_label}”的任务汇总状态应为 "{expected_module}"，'
+                        f'实际为 "{module_status}"。'
+                        "（可使用 sync_artifacts.py --from-xmind 刷新规范归档）"
+                    )
+
+        if root_status is not None and modules_complete and module_statuses:
+            expected_root = _expected_task_rollup(module_statuses)
+            if root_status != expected_root:
+                errors.append(
+                    f'主画布根主题的任务汇总状态应为 "{expected_root}"，'
+                    f'实际为 "{root_status}"。'
+                    "（可使用 sync_artifacts.py --from-xmind 刷新规范归档）"
+                )
 
 
 def validate_xmind_file_with_details(
@@ -279,6 +538,7 @@ def validate_xmind_file_with_details(
 
     _validate_sheet_inventory(content_sheets, sheet_name, errors)
     _validate_topics_integrity(content_sheets, errors)
+    _validate_task_extensions(content_sheets, sheet_name, errors)
 
     ir, parse_errors, parse_warnings, _sheet_titles = _parse_xmind_from_content(
         content_sheets, sheet_name=sheet_name, strict_count=True

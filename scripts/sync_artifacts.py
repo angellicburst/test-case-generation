@@ -19,7 +19,11 @@ from case_baseline import (
 )
 from render_excel_cases import build_workbook_from_ir, save_workbook_atomic
 from render_markdown_cases import render_markdown
-from render_xmind_cases import build_xmind_bytes, save_xmind_atomic
+from render_xmind_cases import (
+    build_xmind_bytes,
+    resolve_preserved_xmind_view_state,
+    save_xmind_atomic,
+)
 from traceability_matrix import sync_traceability_from_cases
 from validate_traceability_bundle import summarize, validate_bundle
 from validation_utils import (
@@ -224,9 +228,28 @@ def main(argv: list[str] | None = None) -> int:
             staged.append((excel_path, temp))
             staged_excel = temp
         if xmind_path is not None:
+            preserved_task_statuses, preserved_folded_keys, view_warning = (
+                resolve_preserved_xmind_view_state(
+                    xmind_path,
+                    ir,
+                    sheet_name=args.sheet_name or sheet_name,
+                    allow_unassigned_title_match=(primary == "xmind" and args.assign_ids),
+                    renumber_mapping=renumber_mapping,
+                )
+            )
+            if view_warning:
+                warnings.append(view_warning)
             xmind_path.parent.mkdir(parents=True, exist_ok=True)
             temp = sibling_temp_path(xmind_path)
-            save_xmind_atomic(build_xmind_bytes(ir, sheet_name=sheet_name), temp)
+            save_xmind_atomic(
+                build_xmind_bytes(
+                    ir,
+                    sheet_name=sheet_name,
+                    case_task_statuses=preserved_task_statuses,
+                    folded_keys=preserved_folded_keys,
+                ),
+                temp,
+            )
             staged.append((xmind_path, temp))
             staged_xmind = temp
     except (OSError, RuntimeError, ValueError) as exc:

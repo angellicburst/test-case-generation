@@ -9,7 +9,7 @@ import re
 import sys
 from collections import Counter
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from traceability_matrix import (
     describe_traceability_mismatch,
@@ -114,6 +114,13 @@ XMIND_MAX_TOPIC_DEPTH = 6
 XMIND_STRUCTURE_RIGHT = "org.xmind.ui.logic.right"
 XMIND_DATA_STRUCTURE_VERSION = "3"
 XMIND_LAYOUT_ENGINE_VERSION = "5"
+XMIND_TASK_EXTENSION_PROVIDER = "org.xmind.ui.task"
+XMIND_TASK_STATUS_TODO = "todo"
+XMIND_TASK_STATUS_DONE = "done"
+XMIND_TASK_ALLOWED_STATUSES = frozenset(
+    {XMIND_TASK_STATUS_TODO, XMIND_TASK_STATUS_DONE}
+)
+XMIND_BRANCH_FOLDED = "folded"
 
 
 def _text(value: Any) -> str:
@@ -2978,6 +2985,200 @@ def parse_xmind_to_ir(
         allow_unassigned_ids=allow_unassigned_ids,
     )
     return ir, errors, warnings
+
+
+def _load_xmind_content_sheets(xmind_path: str | Path) -> list[Any] | None:
+    """Return decoded ``content.json`` sheets from ``xmind_path``, or ``None``."""
+    entries, errors = read_xmind_archive_safe(xmind_path)
+    if errors:
+        return None
+    raw = entries.get("content.json")
+    if raw is None:
+        return None
+    try:
+        content_sheets = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
+        return None
+    return content_sheets if isinstance(content_sheets, list) else None
+
+
+def _extract_topic_task_status(topic: Any) -> str | None:
+    """Return ``'todo'`` or ``'done'`` if ``topic`` carries a valid task extension."""
+    if not isinstance(topic, dict):
+        return None
+    extensions = topic.get("extensions")
+    if not isinstance(extensions, list):
+        return None
+    for entry in extensions:
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("provider") != XMIND_TASK_EXTENSION_PROVIDER:
+            continue
+        content = entry.get("content")
+        if isinstance(content, dict):
+            status = content.get("status")
+            if isinstance(status, str) and status in XMIND_TASK_ALLOWED_STATUSES:
+                return status
+    return None
+
+
+def _is_topic_folded(topic: Any) -> bool:
+    """Return ``True`` if ``topic`` is explicitly marked folded."""
+    return isinstance(topic, dict) and topic.get("branch") == XMIND_BRANCH_FOLDED
+
+
+class XMindFoldedState(NamedTuple):
+    """Semantic folded/expanded snapshot extracted from an existing XMind archive."""
+
+    folded_keys: set[tuple[str, ...]]
+    known_case_ids: set[str]
+    known_unassigned_titles: set[str]
+    folded_unassigned_cases: set[str]
+    folded_unassigned_fields: set[tuple[str, str]]
+
+
+class XMindViewState(NamedTuple):
+    """Combined task-checkbox and folded/expanded view state from an XMind archive."""
+
+    task_statuses_by_id: dict[str, str]
+    task_statuses_by_unassigned_title: dict[str, str]
+    folded_state: XMindFoldedState
+    readable: bool = True
+
+
+def extract_xmind_view_state(
+    xmind_path: str | Path,
+    sheet_name: str = DEFAULT_SHEET_NAME,
+) -> XMindViewState:
+    """Extract XMind task statuses and folded/expanded node state in a single pass.
+
+    Missing or client-extra extensions are ignored safely so archives without
+    task extensions and newly edited client files can normalize without losing
+    checked progress or fold state.
+    """
+    by_id: dict[str, str] = {}
+    by_unassigned_title: dict[str, str] = {}
+    folded_keys: set[tuple[str, ...]] = set()
+    known_case_ids: set[str] = set()
+    known_unassigned_titles: set[str] = set()
+    folded_unassigned_cases: set[str] = set()
+    folded_unassigned_fields: set[tuple[str, str]] = set()
+
+    content_sheets = _load_xmind_content_sheets(xmind_path)
+    if content_sheets is None:
+        return XMindViewState(
+            by_id,
+            by_unassigned_title,
+            XMindFoldedState(
+                folded_keys,
+                known_case_ids,
+                known_unassigned_titles,
+                folded_unassigned_cases,
+                folded_unassigned_fields,
+            ),
+            readable=False,
+        )
+
+    def record_case(case_topic: dict[str, Any]) -> None:
+        title = case_topic.get("title")
+        if not isinstance(title, str) or not title.strip():
+            return
+        discard_errors: list[str] = []
+        case_id, case_title = _split_case_id_and_title(
+            title,
+            "",
+            True,
+            discard_errors,
+            format_hint="{ID} {标题}",
+        )
+        status = _extract_topic_task_status(case_topic)
+        case_folded = _is_topic_folded(case_topic)
+        folded_field_labels = [
+            _text(field_topic.get("title"))
+            for field_topic in _topic_attached_children(case_topic, "", [])
+            if _text(field_topic.get("title")) and _is_topic_folded(field_topic)
+        ]
+        if case_id and case_id not in PLACEHOLDER_IDS:
+            known_case_ids.add(case_id)
+            if status is not None:
+                by_id[case_id] = status
+            if case_folded:
+                folded_keys.add(("main", "case", case_id))
+            for field_label in folded_field_labels:
+                folded_keys.add(("main", "field", case_id, field_label))
+        elif case_title.strip():
+            clean_title = case_title.strip()
+            known_unassigned_titles.add(clean_title)
+            if status is not None:
+                by_unassigned_title[clean_title] = status
+            if case_folded:
+                folded_unassigned_cases.add(clean_title)
+            for field_label in folded_field_labels:
+                folded_unassigned_fields.add((clean_title, field_label))
+
+    for sheet in content_sheets:
+        if not isinstance(sheet, dict):
+            continue
+        title = _text(sheet.get("title"))
+        root_topic = sheet.get("rootTopic")
+        if not isinstance(root_topic, dict):
+            continue
+        if title == sheet_name:
+            if _is_topic_folded(root_topic):
+                folded_keys.add(("main", "root"))
+            for module_topic in _topic_attached_children(root_topic, "", []):
+                module_name = _text(module_topic.get("title"))
+                if module_name and _is_topic_folded(module_topic):
+                    folded_keys.add(("main", "module", module_name))
+                for node in _topic_attached_children(module_topic, "", []):
+                    labels = node.get("labels")
+                    if isinstance(labels, list) and labels:
+                        record_case(node)
+                    elif not _looks_like_case_node(node):
+                        group_name = _text(node.get("title"))
+                        if module_name and group_name and _is_topic_folded(node):
+                            folded_keys.add(("main", "group", module_name, group_name))
+                        for case_topic in _topic_attached_children(node, "", []):
+                            case_labels = case_topic.get("labels")
+                            if isinstance(case_labels, list) and case_labels:
+                                record_case(case_topic)
+        elif title in ("需求追溯", "待确认项"):
+            prefix = "trace" if title == "需求追溯" else "pending"
+            if _is_topic_folded(root_topic):
+                folded_keys.add((prefix, "root"))
+            for entry_topic in _topic_attached_children(root_topic, "", []):
+                entry_id = _text(entry_topic.get("title"))
+                if entry_id and _is_topic_folded(entry_topic):
+                    folded_keys.add((prefix, "entry", entry_id))
+
+    return XMindViewState(
+        by_id,
+        by_unassigned_title,
+        XMindFoldedState(
+            folded_keys,
+            known_case_ids,
+            known_unassigned_titles,
+            folded_unassigned_cases,
+            folded_unassigned_fields,
+        ),
+    )
+
+
+def extract_xmind_case_task_statuses(
+    xmind_path: str | Path,
+    sheet_name: str = DEFAULT_SHEET_NAME,
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Extract XMind-native case task statuses as ``(by_case_id, by_unassigned_title)``."""
+    view = extract_xmind_view_state(xmind_path, sheet_name=sheet_name)
+    return view.task_statuses_by_id, view.task_statuses_by_unassigned_title
+
+
+def extract_xmind_folded_state(
+    xmind_path: str | Path,
+    sheet_name: str = DEFAULT_SHEET_NAME,
+) -> XMindFoldedState:
+    """Extract semantic folded/expanded node state across all XMind sheets."""
+    return extract_xmind_view_state(xmind_path, sheet_name=sheet_name).folded_state
 
 
 # ---------------------------------------------------------------------------
